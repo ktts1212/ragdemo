@@ -54,11 +54,21 @@ public class AgentToolkitFactory {
 
     /** 便捷入口：由受信应用层提供 kbId 与调用者身份，上限取服务端配置。 */
     public AgentToolkit createForRun(long knowledgeBaseId, String principalId, String conversationId) {
+        return createForRun(knowledgeBaseId, principalId, conversationId, java.util.Set.of());
+    }
+
+    /**
+     * Run-scoped toolkit with a server-authorized document whitelist.
+     * Empty set keeps legacy unrestricted behaviour.
+     */
+    public AgentToolkit createForRun(long knowledgeBaseId, String principalId, String conversationId,
+            java.util.Set<Long> scopeDocumentIds) {
         PaperToolExecutionContext context = PaperToolExecutionContext.builder()
                 .knowledgeBaseId(knowledgeBaseId)
                 .principalId(principalId)
                 .conversationId(conversationId)
                 .limits(properties.toLimits())
+                .scopeDocumentIds(scopeDocumentIds)
                 .build();
         return create(context);
     }

@@ -25,7 +25,7 @@ public class GetPaperStructureTool extends AbstractPaperTool {
 
     @Tool("获取论文元数据（标题/作者/年份/DOI）、摘要存在性与章节树（level/sectionId/pageStart/pageEnd/hasContent）。默认不返回全文。")
     public ToolResult<PaperStructureService.PaperStructureView> getStructure(@P("文档 ID（documents.id）") Long documentId) {
-        return guarded(TOOL_NAME, () -> ToolResult.ok(structureService.getStructure(context(), documentId)));
+        return guarded(TOOL_NAME, () -> { requireScopeDocument(documentId); return ToolResult.ok(structureService.getStructure(context(), documentId)); });
     }
 
     @Tool("读取指定章节的正文（必须给 sectionId 或 pathKey），受字符上限约束，超限会标记 truncated。")
@@ -33,7 +33,7 @@ public class GetPaperStructureTool extends AbstractPaperTool {
             @P("文档 ID（documents.id）") Long documentId,
             @P("章节稳定 id（或章节路径锚点 pathKey）") String sectionId,
             @P("最大返回字符数，可空；不得超过服务端上限") Integer maxChars) {
-        return guarded(TOOL_NAME, () -> ToolResult.ok(structureService.readSection(context(), documentId,
-                sectionId, maxChars)));
+        return guarded(TOOL_NAME, () -> { requireScopeDocument(documentId); return ToolResult.ok(structureService.readSection(context(), documentId,
+                sectionId, maxChars)); });
     }
 }

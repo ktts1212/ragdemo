@@ -38,6 +38,7 @@ public class WorkflowRecoveryScheduler {
     private final WorkflowReconciliationService reconciliation;
     private final long intervalMs;
     private final int batchSize;
+    private final long uploadStaleMinutes;
     private final Semaphore concurrency;
     private final ScheduledExecutorService scanner;
     private final ExecutorService workers;
@@ -51,6 +52,7 @@ public class WorkflowRecoveryScheduler {
         this.reconciliation = reconciliation;
         this.intervalMs = Math.max(200L, properties.getWorkflow().getIngestion().getRecoveryIntervalMs());
         this.batchSize = Math.max(1, properties.getWorkflow().getIngestion().getRecoveryBatchSize());
+        this.uploadStaleMinutes = Math.max(1L, properties.getWorkflow().getIngestion().getUploadStaleMinutes());
         int maxConcurrency = Math.max(1, properties.getWorkflow().getIngestion().getRecoveryMaxConcurrency());
         this.concurrency = new Semaphore(maxConcurrency);
         this.scanner = Executors.newSingleThreadScheduledExecutor(
@@ -110,6 +112,18 @@ public class WorkflowRecoveryScheduler {
                 }
             });
             submitted++;
+        }
+        // P1-Final-E：悬挂上传收敛（uploaded + storage_path NULL + 无 task + 超过安全时限）
+        try {
+            java.time.LocalDateTime cutoff = java.time.LocalDateTime.now().minusMinutes(uploadStaleMinutes);
+            for (Long documentId : documentsMapper.findStaleUploads(cutoff, batchSize)) {
+                if (documentsMapper.markUploadInterrupted(documentId) == 1) {
+                    log.warn("悬挂上传已收敛为失败: documentId={}, code=UPLOAD_INTERRUPTED, staleMinutes={}",
+                            documentId, uploadStaleMinutes);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("悬挂上传扫描失败: {}", e.toString());
         }
         return submitted;
     }

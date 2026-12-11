@@ -33,6 +33,10 @@ public class LangChain4jEmbeddingGateway implements EmbeddingGateway {
     private final EmbeddingModel embeddingModel;
     private final RagProperties ragProperties;
 
+    /** P1-B：外部依赖指标（未装配时为 null）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.ragdemo.metrics.RagMetrics metrics;
+
     public LangChain4jEmbeddingGateway(EmbeddingModel embeddingModel, RagProperties ragProperties) {
         this.embeddingModel = embeddingModel;
         this.ragProperties = ragProperties;
@@ -51,14 +55,23 @@ public class LangChain4jEmbeddingGateway implements EmbeddingGateway {
         if (texts == null || texts.isEmpty()) {
             return List.of();
         }
-        int batchSize = Math.max(1, ragProperties.getEmbedding().getBatchSize());
-        List<float[]> vectors = new ArrayList<>(texts.size());
-        for (int start = 0; start < texts.size(); start += batchSize) {
-            int end = Math.min(texts.size(), start + batchSize);
-            vectors.addAll(embedBatch(texts.subList(start, end)));
+        long started = System.currentTimeMillis();
+        boolean ok = false;
+        try {
+            int batchSize = Math.max(1, ragProperties.getEmbedding().getBatchSize());
+            List<float[]> vectors = new ArrayList<>(texts.size());
+            for (int start = 0; start < texts.size(); start += batchSize) {
+                int end = Math.min(texts.size(), start + batchSize);
+                vectors.addAll(embedBatch(texts.subList(start, end)));
+            }
+            log.debug("embedding 完成: 文本数={}, batchSize={}", texts.size(), batchSize);
+            ok = true;
+            return vectors;
+        } finally {
+            if (metrics != null) {
+                metrics.external("embedding", "embed", ok, System.currentTimeMillis() - started);
+            }
         }
-        log.debug("embedding 完成: 文本数={}, batchSize={}", texts.size(), batchSize);
-        return vectors;
     }
 
     /** 单批 embedding + 有限重试；返回顺序与入参一致。 */

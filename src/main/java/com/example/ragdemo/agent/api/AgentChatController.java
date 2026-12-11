@@ -40,8 +40,12 @@ public class AgentChatController {
             return error(400, "INVALID_ARGUMENT", "请求体不能为空");
         }
         try {
-            AgentRunResult result = agentService.run(request.knowledgeBaseId(), request.conversationId(),
-                    request.question(), request.requestKey());
+            AgentRunResult result = (request.researchTaskId() == null || request.researchTaskId().isBlank())
+                    ? agentService.run(request.knowledgeBaseId(), request.conversationId(), request.question(),
+                            request.requestKey())
+                    : agentService.run(request.knowledgeBaseId(), request.conversationId(), request.question(),
+                            request.requestKey(), request.researchTaskId(), request.targetDocumentIds(),
+                        request.loadNotes() == null ? Boolean.TRUE : request.loadNotes());
             if (AgentFinishReason.DISABLED.name().equals(result.finishReason())) {
                 return error(503, "AGENT_DISABLED", result.answer());
             }

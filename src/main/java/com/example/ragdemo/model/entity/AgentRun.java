@@ -50,5 +50,9 @@ public class AgentRun {
 
     private LocalDateTime updatedAt;
 
+    private LocalDateTime deadlineAt;
+    private LocalDateTime cancelRequestedAt;
+    private Integer resumeCount;
+
     private LocalDateTime completedAt;
 }

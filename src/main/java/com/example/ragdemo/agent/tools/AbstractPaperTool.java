@@ -43,6 +43,25 @@ public abstract class AbstractPaperTool {
     }
 
     /**
+     * Research-scope enforcement for tools that take an explicit documentId.
+     * Rejects out-of-scope ids without revealing whether they exist elsewhere.
+     */
+    protected final void requireScopeDocument(Long documentId) {
+        if (!context.allowsDocument(documentId)) {
+            throw PaperToolException.notFoundOrForbidden("documentId=" + documentId);
+        }
+    }
+
+    /** Rejects an unscoped call when a research whitelist is active. */
+    protected final void requireDocumentUnderScope() {
+        if (context.restricted()) {
+            throw PaperToolException.notFoundOrForbidden(
+                    "documentId is required under research scope; unscoped KB-wide access is disabled");
+        }
+    }
+
+
+    /**
      * 统一错误收敛：Tool 方法体一律包在本方法内调用。
      * <p>
      * 任何未预期异常都收敛为 {@link ToolErrorCode#INTERNAL_ERROR}（不向模型暴露堆栈/路径）。

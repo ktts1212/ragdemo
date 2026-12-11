@@ -47,6 +47,16 @@ public class AgentRunRegistry {
     @Transactional
     public AgentRun createOrGet(String requestKey, String conversationId, long knowledgeBaseId,
             String principalId, String question) {
+        return createOrGet(requestKey, conversationId, knowledgeBaseId, principalId, question, 0L);
+    }
+
+    /**
+     * 创建或复用 Run；{@code timeoutMs > 0} 时写入绝对截止时间（数据库时钟，P1-C）。
+     * <p>恢复/重复请求复用同一行 ⇒ Deadline 不会因 Resume 或重试而延长。
+     */
+    @Transactional
+    public AgentRun createOrGet(String requestKey, String conversationId, long knowledgeBaseId,
+            String principalId, String question, long timeoutMs) {
         String key = (requestKey == null || requestKey.isBlank()) ? null : requestKey.trim();
         if (key != null) {
             AgentRun existing = mapper.selectByRequestKey(key);
@@ -67,7 +77,7 @@ public class AgentRunRegistry {
         run.setMemoryCommitted(Boolean.FALSE);
         run.setRevision(0);
         try {
-            mapper.insertRun(run);
+            mapper.insertRun(run, timeoutMs);
         } catch (DuplicateKeyException e) {
             AgentRun existing = mapper.selectByRequestKey(key);
             if (existing == null) {
@@ -142,6 +152,98 @@ public class AgentRunRegistry {
         return mapper.selectByRunId(runId);
     }
 
+    // ==================== P1-C：生命周期（Deadline / Cancel / Resume Budget） ====================
+
+    /** 生命周期判断结果（时间判断在 SQL 中用数据库时钟完成）。 */
+    public enum Lifecycle {
+        ALIVE,
+        CANCELLED,
+        TIMED_OUT,
+        TERMINAL
+    }
+
+    public Lifecycle lifecycle(String runId) {
+        com.example.ragdemo.model.entity.AgentRunLifecycle row = mapper.selectLifecycle(runId);
+        if (row == null) {
+            return Lifecycle.TERMINAL;
+        }
+        if ("TIMED_OUT".equals(row.getStatus())) {
+            return Lifecycle.TIMED_OUT;
+        }
+        if ("CANCELLED".equals(row.getStatus())) {
+            return Lifecycle.CANCELLED;
+        }
+        if (isTerminalStatus(row.getStatus())) {
+            return Lifecycle.TERMINAL;
+        }
+        if (Boolean.TRUE.equals(row.getCancelled())) {
+            return Lifecycle.CANCELLED;
+        }
+        if (Boolean.TRUE.equals(row.getTimedOut())) {
+            return Lifecycle.TIMED_OUT;
+        }
+        return Lifecycle.ALIVE;
+    }
+
+    public static boolean isTerminalStatus(String status) {
+        return "COMPLETED".equals(status) || "FAILED".equals(status)
+                || "TIMED_OUT".equals(status) || "CANCELLED".equals(status);
+    }
+
+    /** 取消请求的提交结果（幂等语义）。 */
+    public enum CancelOutcome {
+        /** 本次首次接受取消请求（Run 仍在运行，由执行者收敛）。 */
+        REQUESTED,
+        /** 尚未开始执行 ⇒ 已直接收敛为 CANCELLED。 */
+        CANCELLED,
+        /** 之前已请求过（幂等）。 */
+        ALREADY_REQUESTED,
+        /** 已终态（成功/失败/超时/取消），不回退。 */
+        ALREADY_TERMINAL,
+        NOT_FOUND
+    }
+
+    /**
+     * 持久化取消请求（跨 Worker 可见）。不要求持有 Lease；但终态收敛仍由执行者/受控恢复用 owner+token 完成。
+     */
+    public CancelOutcome requestCancel(String runId) {
+        AgentRun run = runId == null ? null : mapper.selectByRunId(runId);
+        if (run == null) {
+            return CancelOutcome.NOT_FOUND;
+        }
+        if (isTerminalStatus(run.getStatus()) || run.getCancelRequestedAt() != null) {
+            return run.getCancelRequestedAt() == null ? CancelOutcome.ALREADY_TERMINAL
+                    : CancelOutcome.ALREADY_REQUESTED;
+        }
+        int updated = mapper.requestCancel(runId);
+        if (updated == 0) {
+            return CancelOutcome.ALREADY_REQUESTED;
+        }
+        // 未开始执行的 Run：无需等执行者，直接收敛
+        if (mapper.cancelIfCreated(runId) == 1) {
+            log.info("[agent-lifecycle] Run 尚未开始，已直接取消: runId={}", runId);
+            return CancelOutcome.CANCELLED;
+        }
+        log.info("[agent-lifecycle] 已持久化取消请求: runId={}", runId);
+        return CancelOutcome.REQUESTED;
+    }
+
+    /** 原子消耗一次恢复预算（owner+token + RUNNING + resume_count<max）。 */
+    public boolean consumeResume(Lease lease, int maxResumes) {
+        return mapper.consumeResume(lease.runId(), lease.owner(), lease.fencingToken(),
+                Math.max(1, maxResumes)) == 1;
+    }
+
+    /** 收敛"已请求取消但无人执行"的 Run（恢复路径调用）。 */
+    public boolean settleCancelIfUnattended(String runId) {
+        return mapper.cancelIfUnattended(runId) == 1;
+    }
+
+    /** 收敛"Deadline 已过且无人执行"的 Run（恢复路径调用）。 */
+    public boolean settleTimeoutIfUnattended(String runId) {
+        return mapper.markTimedOutIfUnattended(runId) == 1;
+    }
+
     // ==================== Step 4E：执行租约（新增） ====================
 
     /**
@@ -187,8 +289,14 @@ public class AgentRunRegistry {
         boolean ok = mapper.updateStatusIfOwner(lease.runId(), lease.owner(), lease.fencingToken(), status,
                 errorCode) == 1;
         if (!ok) {
-            log.warn("[agent-lease] 状态写入被拒绝（执行权已易主/租约失效）: runId={}, owner={}, token={}",
+            log.warn("[agent-lease] 状态写入被拒绝（执行权被接管/租约失效）: runId={}, owner={}, token={}",
                     lease.runId(), lease.owner(), lease.fencingToken());
+        } else {
+            // P2-C4 F3：仅在权威 CAS 成功后记录终态事件（失败不产生虚假成功）
+            AgentRunTrace.event("run_finished", lease.runId(), java.util.Map.of(
+                    "status", status,
+                    "terminationReason", errorCode == null ? "NONE" : errorCode,
+                    "generation", lease.generation()));
         }
         return ok;
     }

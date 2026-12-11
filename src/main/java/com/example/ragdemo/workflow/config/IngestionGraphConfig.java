@@ -98,9 +98,10 @@ public class IngestionGraphConfig {
     @Bean
     public WorkflowExecutionCoordinator ingestionExecutionCoordinator(TaskLeaseService taskLeaseService,
             IngestionWorkflowRunner ingestionWorkflowRunner, DocumentsMapper documentsMapper,
-            FailureClassifier failureClassifier, RagProperties ragProperties) {
+            FailureClassifier failureClassifier, IngestionStatusUpdater ingestionStatusUpdater,
+            com.example.ragdemo.metrics.RagMetrics ragMetrics, RagProperties ragProperties) {
         return new WorkflowExecutionCoordinator(taskLeaseService, ingestionWorkflowRunner,
-                documentsMapper, failureClassifier, ragProperties);
+                documentsMapper, failureClassifier, ingestionStatusUpdater, ragMetrics, ragProperties);
     }
 
     @Bean

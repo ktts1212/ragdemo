@@ -27,11 +27,14 @@ public interface AgentRunMapper {
     @Insert("""
             INSERT INTO agent_runs (run_id, conversation_id, knowledge_base_id, principal_id, request_key,
                                     thread_id, status, question_digest, memory_committed, revision,
-                                    created_at, updated_at)
-            VALUES (#{runId}, #{conversationId}, #{knowledgeBaseId}, #{principalId}, #{requestKey},
-                    #{threadId}, 'CREATED', #{questionDigest}, FALSE, 0, NOW(), NOW())
+                                    deadline_at, resume_count, created_at, updated_at)
+            VALUES (#{run.runId}, #{run.conversationId}, #{run.knowledgeBaseId}, #{run.principalId},
+                    #{run.requestKey}, #{run.threadId}, 'CREATED', #{run.questionDigest}, FALSE, 0,
+                    CASE WHEN #{timeoutMs} > 0
+                         THEN NOW() + (#{timeoutMs} * INTERVAL '1 millisecond') ELSE NULL END,
+                    0, NOW(), NOW())
             """)
-    int insertRun(AgentRun run);
+    int insertRun(@Param("run") AgentRun run, @Param("timeoutMs") long timeoutMs);
 
     @Select("SELECT * FROM agent_runs WHERE run_id = #{runId}")
     AgentRun selectByRunId(@Param("runId") String runId);
@@ -99,6 +102,8 @@ public interface AgentRunMapper {
                AND ( status IN ('CREATED', 'INTERRUPTED')
                      OR (status = 'RUNNING' AND lease_expires_at IS NOT NULL
                          AND lease_expires_at < NOW()) )
+               AND cancel_requested_at IS NULL
+               AND (deadline_at IS NULL OR deadline_at > NOW())
             """)
     int tryAcquireLease(@Param("runId") String runId, @Param("owner") String owner,
             @Param("ttlSeconds") long ttlSeconds);
@@ -120,9 +125,9 @@ public interface AgentRunMapper {
             UPDATE agent_runs
                SET status = #{status}, last_error_code = #{errorCode}, revision = revision + 1,
                    updated_at = NOW(),
-                   completed_at = CASE WHEN #{status} IN ('COMPLETED', 'FAILED') THEN NOW() ELSE completed_at END,
-                   lease_owner = CASE WHEN #{status} IN ('COMPLETED', 'FAILED') THEN NULL ELSE lease_owner END,
-                   lease_expires_at = CASE WHEN #{status} IN ('COMPLETED', 'FAILED') THEN NULL ELSE lease_expires_at END
+                   completed_at = CASE WHEN #{status} IN ('COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED') THEN NOW() ELSE completed_at END,
+                   lease_owner = CASE WHEN #{status} IN ('COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED') THEN NULL ELSE lease_owner END,
+                   lease_expires_at = CASE WHEN #{status} IN ('COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED') THEN NULL ELSE lease_expires_at END
              WHERE run_id = #{runId} AND lease_owner = #{owner} AND fencing_token = #{token}
             """)
     int updateStatusIfOwner(@Param("runId") String runId, @Param("owner") String owner,
@@ -143,4 +148,77 @@ public interface AgentRunMapper {
 
     @Select("SELECT generation FROM agent_runs WHERE run_id = #{runId}")
     Integer currentGeneration(@Param("runId") String runId);
+
+    // ==================== P1-C：生命周期（Deadline / Cancel / Resume Budget） ====================
+
+    /** 生命周期视图：所有时间判断都用数据库时钟（跨 JVM 一致）。 */
+    @Select("""
+            SELECT status,
+                   (cancel_requested_at IS NOT NULL) AS cancelled,
+                   (deadline_at IS NOT NULL AND deadline_at <= NOW()) AS timedOut
+              FROM agent_runs WHERE run_id = #{runId}
+            """)
+    com.example.ragdemo.model.entity.AgentRunLifecycle selectLifecycle(@Param("runId") String runId);
+
+    /** 请求取消（幂等）：只对 CREATED/RUNNING 生效；已完成/已取消不改变。 */
+    @Update("""
+            UPDATE agent_runs
+               SET cancel_requested_at = NOW(), updated_at = NOW()
+             WHERE run_id = #{runId}
+               AND status IN ('CREATED', 'RUNNING')
+               AND cancel_requested_at IS NULL
+            """)
+    int requestCancel(@Param("runId") String runId);
+
+    /** 尚未开始执行的 Run：取消请求可直接收敛为 CANCELLED（无需租约）。 */
+    @Update("""
+            UPDATE agent_runs
+               SET status = 'CANCELLED', last_error_code = 'AGENT_CANCELLED',
+                   completed_at = NOW(), updated_at = NOW(), revision = revision + 1
+             WHERE run_id = #{runId} AND status = 'CREATED'
+            """)
+    int cancelIfCreated(@Param("runId") String runId);
+
+    /** 已请求取消且当前无有效执行者：由恢复路径收敛为 CANCELLED。 */
+    @Update("""
+            UPDATE agent_runs
+               SET status = 'CANCELLED', last_error_code = 'AGENT_CANCELLED',
+                   completed_at = NOW(), updated_at = NOW(), revision = revision + 1,
+                   lease_owner = NULL, lease_expires_at = NULL
+             WHERE run_id = #{runId}
+               AND cancel_requested_at IS NOT NULL
+               AND status IN ('CREATED', 'RUNNING')
+               AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at < NOW())
+            """)
+    int cancelIfUnattended(@Param("runId") String runId);
+
+    /** Deadline 已过且无有效执行者：收敛为 TIMED_OUT。 */
+    @Update("""
+            UPDATE agent_runs
+               SET status = 'TIMED_OUT', last_error_code = 'AGENT_TIMEOUT',
+                   completed_at = NOW(), updated_at = NOW(), revision = revision + 1,
+                   lease_owner = NULL, lease_expires_at = NULL
+             WHERE run_id = #{runId}
+               AND deadline_at IS NOT NULL AND deadline_at <= NOW()
+               AND cancel_requested_at IS NULL
+               AND status IN ('CREATED', 'RUNNING')
+               AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at < NOW())
+            """)
+    int markTimedOutIfUnattended(@Param("runId") String runId);
+
+    /**
+     * 原子消耗一次 Resume 预算（仅在当前 owner+token 且 RUNNING 时）。
+     *
+     * @return 1 = 已计数并允许恢复；0 = 预算耗尽或执行权失效
+     */
+    @Update("""
+            UPDATE agent_runs
+               SET resume_count = resume_count + 1, updated_at = NOW()
+             WHERE run_id = #{runId}
+               AND lease_owner = #{owner} AND fencing_token = #{token}
+               AND status = 'RUNNING'
+               AND resume_count < #{maxResumes}
+            """)
+    int consumeResume(@Param("runId") String runId, @Param("owner") String owner,
+            @Param("token") long token, @Param("maxResumes") int maxResumes);
 }

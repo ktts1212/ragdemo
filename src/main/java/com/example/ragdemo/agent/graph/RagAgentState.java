@@ -60,6 +60,8 @@ public class RagAgentState extends AgentState {
     public static final String LLM_TURNS_USED = "llmTurnsUsed";
     public static final String DUPLICATE_CALLS = "duplicateCalls";
     public static final String CONTEXT_CHARS = "contextChars";
+    /** P2-B H3：本 Run 已由 search_tools 合法发现的工具（稳定 toolId/name），随 Checkpoint 持久化。 */
+    public static final String TOOLS_LOADED = "toolsLoaded";
     public static final String LAST_AI_TEXT = "lastAiText";
     public static final String FINISH_REASON = "finishReason";
     public static final String FINAL_ANSWER = "finalAnswer";
@@ -67,6 +69,8 @@ public class RagAgentState extends AgentState {
     public static final String L3_CONTEXT = "l3Context";
     public static final String L3_SOURCES = "l3Sources";
     public static final String L3_APPLIED = "l3Applied";
+    /** P1-Final-F2：本次执行的 Fencing Token（随状态快照持久化，Checkpoint 触发器据此做代际校验）。 */
+    public static final String AGENT_FENCING_TOKEN = "agentFencingToken";
 
     public RagAgentState(Map<String, Object> initData) {
         super(initData);
@@ -143,6 +147,10 @@ public class RagAgentState extends AgentState {
         return this.<Integer>value(L3_APPLIED, 0) == 1;
     }
 
+    public long agentFencingToken() {
+        return this.<Number>value(AGENT_FENCING_TOKEN, 0L).longValue();
+    }
+
     // ==================== JSON 结构（解码失败由 AgentStateCodec 抛出明确错误，不静默降级） ====================
 
     public List<AgentMessage> messages() {
@@ -163,6 +171,11 @@ public class RagAgentState extends AgentState {
 
     public List<String> handles() {
         return AgentStateCodec.strings(raw(HANDLES));
+    }
+
+    /** P2-B H3：显式已发现工具集合（消息裁剪/摘要后依然保留）。 */
+    public List<String> toolsLoaded() {
+        return AgentStateCodec.strings(raw(TOOLS_LOADED));
     }
 
     public List<String> errors() {

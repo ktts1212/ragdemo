@@ -42,8 +42,13 @@ public class IngestionWorkflowRunner {
         return RunnableConfig.builder().threadId(threadIdOf(taskId)).build();
     }
 
-    /** 首次启动或恢复（按是否已有 checkpoint 自动决定）。 */
-    public Optional<IngestionState> startOrResume(KnowledgeDocument document, Long taskId) {
+    /**
+     * 首次启动或恢复（**无租约**）。
+     * <p><b>仅同包测试 / PoC 回放</b>：不注入 owner/token ⇒ 节点走"无 fencing"兼容分支。
+     * 生产入口只有 {@code WorkflowExecutionCoordinator} 调用的三参重载；本方法为包可见，
+     * 防止其它包的生产代码绕过执行权（P1-A 补充检查）。
+     */
+    Optional<IngestionState> startOrResume(KnowledgeDocument document, Long taskId) {
         return startOrResume(document, taskId, null);
     }
 
@@ -56,6 +61,9 @@ public class IngestionWorkflowRunner {
      * @param lease 为 {@code null} 时退化为 Step 4 的无租约行为（仅历史测试/离线重跑使用）
      */
     public Optional<IngestionState> startOrResume(KnowledgeDocument document, Long taskId, Lease lease) {
+        if (lease == null) {
+            log.warn("无租约执行入库图（仅测试/PoC 路径，不提供 fencing）: threadId={}", threadIdOf(taskId));
+        }
         RunnableConfig config = configOf(taskId);
         boolean resume = hasCheckpoint(config);
         Map<String, Object> inputs = resume
@@ -86,8 +94,12 @@ public class IngestionWorkflowRunner {
         return merged;
     }
 
-    /** 显式恢复（供后续步骤/人工运维使用）。 */
-    public Optional<IngestionState> resume(long taskId) {
+    /**
+     * 显式恢复（**无租约**）。
+     * <p><b>仅测试 / 人工运维</b>：生产恢复必须经 Coordinator 的带租约入口；
+     * 本方法为包可见，避免其它包绕过执行权（P1-A 补充检查）。
+     */
+    Optional<IngestionState> resume(long taskId) {
         return graph.invoke(GraphInput.resume(), configOf(taskId));
     }
 

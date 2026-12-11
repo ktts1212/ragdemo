@@ -23,7 +23,7 @@ public class ChatConversation {
 
     /** 使用的模型 key（deepseek / zhipu / ...） */
     private String modelKey;
-
+    private String principalId;
     /** 会话标题 */
     private String title;
 

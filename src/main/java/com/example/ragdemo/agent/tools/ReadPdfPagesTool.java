@@ -42,6 +42,7 @@ public class ReadPdfPagesTool extends AbstractPaperTool {
             }
             // §5.4：使用前必须重新验证句柄授权（不能只依赖最初领取成功）
             PdfHandleService.VerifiedHandle verified = pdfHandleService.verify(context(), pdfHandle);
+            requireScopeDocument(verified.documentId());
             if (!PdfHandleService.KIND_PDF.equals(verified.kind())) {
                 throw PaperToolException.invalidArgument("该句柄不是原始 PDF 句柄，不能按页读取");
             }

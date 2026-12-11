@@ -51,7 +51,8 @@ public class PrepareNode {
         int dimension = ragProperties.getEmbedding().getDimension();
         String fingerprint = artifacts.embeddingFingerprint(modelId, dimension, batchSize);
 
-        statusUpdater.updateDocumentStatus(dbDocumentId, "parsing", 20, null);
+        statusUpdater.updateDocumentStatusForLease(state.taskId(), dbDocumentId, state.workerId(),
+                state.fencingToken(), "parsing", 20, null);
         log.info("入库图 prepare: taskId={}, documentId={}, version={}, model={}, dim={}, batchSize={}, fp={}",
                 state.taskId(), dbDocumentId, version, modelId, dimension, batchSize, fingerprint);
 

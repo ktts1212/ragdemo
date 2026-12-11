@@ -3,6 +3,7 @@ package com.example.ragdemo.agent.tools;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 一次 Tool 调用的受信执行上下文（Step 2 §3，P0）。
@@ -23,13 +24,15 @@ public final class PaperToolExecutionContext {
     private final String principalId;
     private final String conversationId;
     private final PaperToolLimits limits;
+    private final Set<Long> scopeDocumentIds;
 
     private PaperToolExecutionContext(long knowledgeBaseId, String principalId, String conversationId,
-            PaperToolLimits limits) {
+            PaperToolLimits limits, Set<Long> scopeDocumentIds) {
         this.knowledgeBaseId = knowledgeBaseId;
         this.principalId = principalId;
         this.conversationId = conversationId;
         this.limits = limits;
+        this.scopeDocumentIds = scopeDocumentIds;
     }
 
     public static PaperToolExecutionContext of(long knowledgeBaseId, PaperToolLimits limits) {
@@ -58,9 +61,28 @@ public final class PaperToolExecutionContext {
         return limits;
     }
 
+    /** True when a research document whitelist is active for this Run. */
+    public boolean restricted() {
+        return !scopeDocumentIds.isEmpty();
+    }
+
+    /** Empty = unrestricted; otherwise only listed documentIds are reachable. */
+    public Set<Long> scopeDocumentIds() {
+        return scopeDocumentIds;
+    }
+
+    /** Document-level check; always true when unrestricted. */
+    public boolean allowsDocument(Long documentId) {
+        if (scopeDocumentIds.isEmpty()) {
+            return true;
+        }
+        return documentId != null && scopeDocumentIds.contains(documentId);
+    }
+
     /** 日志用范围描述（只含 kbId，不含任何内容/密钥）。 */
     public String describeScope() {
-        return "kb=" + knowledgeBaseId + (principalId == null ? "" : ", principal=" + principalId);
+        return "kb=" + knowledgeBaseId + (principalId == null ? "" : ", principal=" + principalId)
+                + (restricted() ? ", docs=" + scopeDocumentIds.size() : "");
     }
 
     /** 上下文完整快照（用于结构化日志，禁止放入用户内容）。 */
@@ -69,6 +91,9 @@ public final class PaperToolExecutionContext {
         fields.put("knowledgeBaseId", knowledgeBaseId);
         fields.put("principalId", principalId);
         fields.put("conversationId", conversationId);
+        if (restricted()) {
+            fields.put("scopeDocumentIds", scopeDocumentIds);
+        }
         return fields;
     }
 
@@ -77,6 +102,7 @@ public final class PaperToolExecutionContext {
         private String principalId;
         private String conversationId;
         private PaperToolLimits limits;
+        private Set<Long> scopeDocumentIds;
 
         public Builder knowledgeBaseId(Long knowledgeBaseId) {
             this.knowledgeBaseId = knowledgeBaseId;
@@ -98,13 +124,19 @@ public final class PaperToolExecutionContext {
             return this;
         }
 
+        public Builder scopeDocumentIds(Set<Long> scopeDocumentIds) {
+            this.scopeDocumentIds = scopeDocumentIds;
+            return this;
+        }
+
         public PaperToolExecutionContext build() {
             Objects.requireNonNull(knowledgeBaseId, "受信上下文缺少 knowledgeBaseId：Tool 不得在无知识库范围下执行");
             if (knowledgeBaseId <= 0) {
                 throw new IllegalArgumentException("knowledgeBaseId 必须为正数: " + knowledgeBaseId);
             }
+            Set<Long> scope = scopeDocumentIds == null ? Set.of() : Set.copyOf(scopeDocumentIds);
             return new PaperToolExecutionContext(knowledgeBaseId, principalId, conversationId,
-                    limits == null ? PaperToolLimits.defaults() : limits);
+                    limits == null ? PaperToolLimits.defaults() : limits, scope);
         }
     }
 }

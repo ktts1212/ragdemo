@@ -32,6 +32,8 @@ public class ChatModelFactory {
                     .modelName(modelConfig.getModelName())
                     .temperature(modelConfig.getTemperature())
                     .maxTokens(modelConfig.getMaxOutputTokens())
+                    .timeout(java.time.Duration.ofSeconds(modelConfig.getTimeoutSeconds() == null ? 120 : modelConfig.getTimeoutSeconds()))
+                    .maxRetries(1)
                     .build();
             default -> throw new IllegalArgumentException("不支持的Provider：" + modelConfig.getProvider());
         };

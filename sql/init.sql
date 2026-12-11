@@ -217,9 +217,12 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     thread_id VARCHAR(128) NOT NULL UNIQUE,
 
     status VARCHAR(16) NOT NULL DEFAULT 'CREATED'
-        CHECK (status IN ('CREATED', 'RUNNING', 'INTERRUPTED', 'COMPLETED', 'FAILED')),
+        CHECK (status IN ('CREATED', 'RUNNING', 'INTERRUPTED', 'COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED')),
 
     question_digest VARCHAR(64),
+    deadline_at TIMESTAMP,
+    cancel_requested_at TIMESTAMP,
+    resume_count INT NOT NULL DEFAULT 0,
     memory_committed BOOLEAN NOT NULL DEFAULT FALSE,
     revision INT NOT NULL DEFAULT 0,
     last_error_code VARCHAR(64),

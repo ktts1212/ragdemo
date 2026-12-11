@@ -44,6 +44,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 @Component
 public class RagAgentGraphFactory {
 
+    /** P2-C2：可选；未装配时退回旧行为。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.ragdemo.agent.context.AgentContextBuilder contextBuilder;
+
     public static final String NODE_DECISION = "decide";
     public static final String NODE_TOOLS = "tools";
     public static final String NODE_FINALIZE = "finalize";
@@ -51,6 +55,10 @@ public class RagAgentGraphFactory {
     private final AgentChatClient chatClient;
     private final AgentProperties properties;
     private final ObjectMapper objectMapper;
+
+    /** P1-B：指标（字段注入保持既有构造器签名；未装配时为 null）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.ragdemo.metrics.RagMetrics metrics;
 
     public RagAgentGraphFactory(AgentChatClient chatClient, AgentProperties properties,
             ObjectMapper objectMapper) {
@@ -74,6 +82,7 @@ public class RagAgentGraphFactory {
         schema.put(RagAgentState.ERRORS, Channels.<String>base(() -> "[]"));
         schema.put(RagAgentState.WARNINGS, Channels.<String>base(() -> "[]"));
         schema.put(RagAgentState.CALL_FINGERPRINTS, Channels.<String>base(() -> "[]"));
+        schema.put(RagAgentState.TOOLS_LOADED, Channels.<String>base(() -> "[]"));
         schema.put(RagAgentState.PENDING_TOOL_CALLS, Channels.<String>base(() -> "[]"));
         schema.put(RagAgentState.TOOL_CALLS_USED, Channels.<Integer>base(() -> 0));
         schema.put(RagAgentState.LLM_TURNS_USED, Channels.<Integer>base(() -> 0));
@@ -86,6 +95,7 @@ public class RagAgentGraphFactory {
         schema.put(RagAgentState.L3_CONTEXT, Channels.<String>base(() -> ""));
         schema.put(RagAgentState.L3_SOURCES, Channels.<String>base(() -> "[]"));
         schema.put(RagAgentState.L3_APPLIED, Channels.<Integer>base(() -> 0));
+        schema.put(RagAgentState.AGENT_FENCING_TOKEN, Channels.<Long>base(() -> 0L));
         return schema;
     }
 
@@ -130,8 +140,8 @@ public class RagAgentGraphFactory {
             java.util.Collection<String> interruptsBefore,
             com.example.ragdemo.agent.runtime.AgentLeaseGuard guard) throws GraphStateException {
         AgentLimits limits = AgentLimits.from(properties);
-        AgentDecisionNode decisionNode = new AgentDecisionNode(chatClient, registry, limits, guard);
-        ToolExecutorNode toolsNode = new ToolExecutorNode(registry, limits, objectMapper, guard);
+        AgentDecisionNode decisionNode = new AgentDecisionNode(chatClient, registry, limits, guard, contextBuilder);
+        ToolExecutorNode toolsNode = new ToolExecutorNode(registry, limits, objectMapper, guard, metrics);
         FinalizeAnswerNode finalizeNode = new FinalizeAnswerNode(chatClient, limits, guard);
 
         StateGraph<RagAgentState> graph = new StateGraph<>(schema(), new AgentStateSerializer());

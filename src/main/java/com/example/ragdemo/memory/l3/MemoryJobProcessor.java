@@ -60,6 +60,10 @@ public class MemoryJobProcessor {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private MemoryJobFaultHook faultHook;
 
+    /** P1-B：业务指标（未装配时为 null）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.ragdemo.metrics.RagMetrics metrics;
+
     private void fault(String point) {
         if (faultHook != null) {
             faultHook.at(point);
@@ -110,13 +114,21 @@ public class MemoryJobProcessor {
         }
         int done = 0;
         for (MemoryExtractionJob job : jobs) {
-            try {
-                if (process(job)) {
+            long jobStarted = System.currentTimeMillis();
+            boolean ok = false;
+            try (var jobScope = com.example.ragdemo.common.RequestContext.openScope(
+                    com.example.ragdemo.common.RequestContext.JOB_ID, job.getJobId())) {
+                ok = process(job);
+                if (ok) {
                     done++;
                 }
             } catch (RuntimeException e) {
                 log.error("[l3-worker] 任务处理异常: jobId={}", job.getJobId(), e);
                 outbox.markFailed(job, owner, "WORKER_ERROR");
+            } finally {
+                if (metrics != null) {
+                    metrics.memory(ok ? "done" : "failed", System.currentTimeMillis() - jobStarted);
+                }
             }
         }
         log.info("[l3-worker] 批次完成: owner={}, claimed={}, done={}", owner, jobs.size(), done);

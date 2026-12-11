@@ -44,15 +44,27 @@ public class SearchPaperTool extends AbstractPaperTool {
         }
     }
 
-    @Tool("在授权知识库内做向量语义检索，返回相关片段、相似度与出处。只检索，不做总结或回答。")
-    public ToolResult<SearchView> search(@P("检索查询语句") String query,
-            @P("返回条数，1-10，缺省为上限") Integer topK) {
+    /** 兼容旧调用：不限定文档。 */
+    public ToolResult<SearchView> search(String query, Integer topK) {
+        return search(query, topK, null);
+    }
+
+    @Tool("Search authorized KB chunks. topK must be 1..10 (default 5). In research mode documentId is REQUIRED and must be inside the task whitelist.")
+    public ToolResult<SearchView> search(@P("query") String query, @P("topK int, allowed 1..10, default 5; values >10 or <1 are rejected") Integer topK, @P("documentId (optional; required under research scope)") Long documentId) {
         return guarded(TOOL_NAME, () -> {
             String normalizedQuery = requireQuery(query);
             int k = resolveTopK(topK);
 
-            List<RetrievedChunk> chunks = retrievalService
-                    .retrieve(new RetrievalRequest(normalizedQuery, knowledgeBaseId(), k, null));
+            if (documentId == null) {
+                requireDocumentUnderScope();
+            } else {
+                requireScopeDocument(documentId);
+            }
+
+            RetrievalRequest request = new RetrievalRequest(normalizedQuery, knowledgeBaseId(), k, null); List<RetrievedChunk> chunks = documentId == null ? retrievalService.retrieve(request) : retrievalService.retrieveInDocument(request, documentId);
+            if (context().restricted()) {
+                chunks = chunks.stream().filter(c -> context().allowsDocument(c.documentId())).toList();
+            }
 
             int budget = limits().searchContentMaxChars();
             List<SearchHit> hits = new ArrayList<>();
@@ -103,7 +115,7 @@ public class SearchPaperTool extends AbstractPaperTool {
             throw PaperToolException.invalidArgument("topK 必须为正整数");
         }
         if (topK > max) {
-            throw PaperToolException.limitExceeded("topK", topK, max);
+            throw PaperToolException.limitExceeded("topK (allowed 1.." + max + "; retry with a valid value)", topK, max);
         }
         return topK;
     }

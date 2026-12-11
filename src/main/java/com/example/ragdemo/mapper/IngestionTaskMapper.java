@@ -23,7 +23,8 @@ public interface IngestionTaskMapper extends BaseMapper<IngestionTask> {
      * 不得把已经 {@code success}/{@code failed} 的任务翻回 {@code running}（幂等保护）。
      */
     @Update("UPDATE ingestion_tasks SET status = 'running', started_at = COALESCE(started_at, NOW()), "
-            + "updated_at = NOW() WHERE id = #{id} AND status NOT IN ('success', 'failed')")
+            + "updated_at = NOW() WHERE id = #{id} "
+            + "AND status NOT IN ('success', 'failed', 'retry_wait', 'waiting')")
     int markRunning(@Param("id") Long id);
 
     // ==================== Step 5：租约 / 原子抢占 / fencing ====================
@@ -53,6 +54,19 @@ public interface IngestionTaskMapper extends BaseMapper<IngestionTask> {
 
     @Select("SELECT fencing_token FROM ingestion_tasks WHERE id = #{taskId}")
     Long currentFencingToken(@Param("taskId") Long taskId);
+
+    /** P1-A：当前业务执行尝试次数（首次领取即为 1）。 */
+    @Select("SELECT attempt_count FROM ingestion_tasks WHERE id = #{taskId}")
+    Integer attemptCount(@Param("taskId") Long taskId);
+
+    /**
+     * P1-A：**仅当任务仍未被任何 Worker 持有**时标记 failed（用于"协调层之前"的意外异常兜底）。
+     * <p>不会覆盖已被领取/已终态的任务状态 ⇒ 旧 Worker 或迟到兜底无法破坏新执行者的状态。
+     */
+    @Update("UPDATE ingestion_tasks SET status = 'failed', error_message = #{message}, "
+            + "finished_at = NOW(), updated_at = NOW() "
+            + "WHERE id = #{taskId} AND status = 'pending' AND lease_owner IS NULL")
+    int markFailedIfUnclaimed(@Param("taskId") Long taskId, @Param("message") String message);
 
     /** 续租：只允许 owner + 当前 token + running 续租（长任务不被误接管）。 */
     @Update("UPDATE ingestion_tasks SET lease_expires_at = NOW() + (#{ttlSeconds} * INTERVAL '1 second'), "

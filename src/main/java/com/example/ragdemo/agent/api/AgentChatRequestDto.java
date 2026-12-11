@@ -12,10 +12,22 @@ package com.example.ragdemo.agent.api;
  * @param conversationId 仅作为日志/trace 元数据，本步<b>不</b>读取跨请求历史
  */
 public record AgentChatRequestDto(String question, Long knowledgeBaseId, String conversationId,
-        String requestKey) {
+        String requestKey, String researchTaskId, java.util.List<Long> targetDocumentIds,
+        Boolean loadNotes) {
+    public AgentChatRequestDto(String question, Long knowledgeBaseId, String conversationId,
+            String requestKey, String researchTaskId, java.util.List<Long> targetDocumentIds) {
+        this(question, knowledgeBaseId, conversationId, requestKey, researchTaskId, targetDocumentIds,
+                Boolean.TRUE);
+    }
+
+    /** 兼容旧 3/4 参构造。 */
+    public AgentChatRequestDto(String question, Long knowledgeBaseId, String conversationId) {
+        this(question, knowledgeBaseId, conversationId, null, null, null, Boolean.TRUE);
+    }
+
+    public AgentChatRequestDto(String question, Long knowledgeBaseId, String conversationId, String requestKey) {
+        this(question, knowledgeBaseId, conversationId, requestKey, null, null, Boolean.TRUE);
+    }
 
     /** 兼容旧调用的三参构造（requestKey 缺省为 null）。 */
-    public AgentChatRequestDto(String question, Long knowledgeBaseId, String conversationId) {
-        this(question, knowledgeBaseId, conversationId, null);
-    }
 }

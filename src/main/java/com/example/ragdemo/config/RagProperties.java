@@ -50,6 +50,21 @@ public class RagProperties {
             private int recoveryBatchSize = 10;
             /** Step 5：恢复并发上限（避免同时启动过多图执行） */
             private int recoveryMaxConcurrency = 2;
+
+            /** P1-A：业务执行尝试次数上限（含首次执行；Lease 续租/调度器扫描不计入）。 */
+            private int maxAttempts = 3;
+
+            /** P1-A：指数退避的最大等待秒数（避免无限增长）。 */
+            private long retryBackoffMaxSeconds = 120L;
+
+            /**
+             * P1-Final-E：悬挂上传判定时限（分钟）。
+             *
+             * <p>正常上传耗时有上限（Spring multipart 50MB + MinIO SDK 默认 HTTP 超时，分钟级），
+             * 因此超过该时限仍满足 uploaded + storage_path NULL + 无 task 的记录只能来自
+             * "MinIO 成功后确认事务未提交"的进程中断，而非活跃上传。
+             */
+            private long uploadStaleMinutes = 30;
         }
     }
 
@@ -75,6 +90,8 @@ public class RagProperties {
         private String modelName;
         private Double temperature;
         private Integer maxOutputTokens;
+        /** P1-D：单次 LLM 请求超时（秒）。Run Deadline 仍是总上限。 */
+        private Integer timeoutSeconds = 120;
     }
 
     @Data

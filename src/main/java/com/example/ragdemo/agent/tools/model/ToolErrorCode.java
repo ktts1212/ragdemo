@@ -42,6 +42,9 @@ public enum ToolErrorCode {
     /** pdfHandle 被篡改、过期或不匹配当前知识库 */
     HANDLE_INVALID,
 
+    /** P2-C3: 外层有界等待超时（不保证底层已停止）。 */
+    TIMEOUT,
+
     /** 未预期的内部错误（已收敛，不向模型暴露堆栈/内容） */
     INTERNAL_ERROR
 }

@@ -73,6 +73,10 @@ public class AgentDurableRunService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.example.ragdemo.memory.l3.MemoryL3ContextService l3ContextService;
 
+    /** P1-B：业务指标（未装配时为 null，不影响执行）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.ragdemo.metrics.RagMetrics metrics;
+
     public AgentDurableRunService(AgentProperties properties, AgentToolkitFactory toolkitFactory,
             RagAgentGraphFactory graphFactory, AgentRunRegistry registry, AgentReconciler reconciler,
             ConversationMemoryService memoryService, ObjectProvider<PostgresSaverV2> saverProvider) {
@@ -99,19 +103,27 @@ public class AgentDurableRunService {
      * @param requestKey     可选幂等键；同 key 重试返回同一 Run，不同问题则拒绝
      */
     public DurableRunOutcome run(Long requestedKbId, String conversationId, String question, String requestKey) {
+        long started = System.currentTimeMillis();
         requireDurable();
         String trimmed = requireQuestion(question);
         long kbId = resolveKnowledgeBaseId(requestedKbId);
         String effectiveConversation = resolveConversation(conversationId, kbId);
 
-        // ① requestKey 幂等创建；同 key 不同问题 ⇒ 409
-        AgentRun run = registry.createOrGet(requestKey, effectiveConversation, kbId, null, trimmed);
+        // ① requestKey 幂等创建；同 key 不同问题 ⇒ 409（P1-C：创建时写入绝对 Deadline）
+        AgentRun run = registry.createOrGet(requestKey, effectiveConversation, kbId, null, trimmed,
+                properties.getRunTimeoutMs());
         if (requestKey != null && !requestKey.isBlank()) {
             String digest = digest(trimmed);
             if (run.getQuestionDigest() != null && !run.getQuestionDigest().equals(digest)) {
                 throw new AgentRequestException(409, "AGENT_REQUEST_KEY_CONFLICT",
                         "同一 requestKey 已用于另一个问题，拒绝静默复用");
             }
+        }
+
+        // P1-C：终态 / 取消请求 / Deadline 先于 Checkpoint 重入判断（超时/取消不得再执行或补记忆）
+        DurableRunOutcome settled = settleTerminalOrLifecycleBeforeExecution(run, started);
+        if (settled != null) {
+            return settled;
         }
 
         PostgresSaverV2 saver = requireSaver();
@@ -148,21 +160,63 @@ public class AgentDurableRunService {
 
         boolean resuming = checkpointState != null;
         String path = resuming ? "RESUME_GRAPH" : "NEW_RUN";
+        // P1-C：Resume 预算（原子消耗；首次执行不计）
+        if (resuming && !registry.consumeResume(lease, properties.getDurable().getMaxResumeAttempts())) {
+            log.warn("[agent-durable] Resume 预算耗尽，拒绝继续恢复: runId={}", run.getRunId());
+            registry.markStatus(lease, "FAILED", "AGENT_RESUME_BUDGET_EXHAUSTED");
+            if (metrics != null) {
+                metrics.agent("failure", System.currentTimeMillis() - started);
+            }
+            return terminalOutcome(registry.reload(run.getRunId()), "FAILED",
+                    "Resume 次数已达上限，Run 已终止（AGENT_RESUME_BUDGET_EXHAUSTED）",
+                    System.currentTimeMillis() - started);
+        }
         RagAgentState finalState;
         AgentReconciler.Reconciliation reconciliation;
         // ④ 执行期心跳 + 节点守卫：守卫为本次 Run 独立实例，随 try-with-resources 必然关闭（不遗留后台线程）
         try (AgentLeaseGuard guard = AgentLeaseGuard.heartbeat(registry, lease, ttlSeconds,
                 properties.getDurable().getLeaseHeartbeatSeconds())) {
             CompiledGraph<RagAgentState> graph = compile(toolRegistry, saver, guard);
+            // P2-C4 H3：仅在确认进入恢复执行路径后记录（Resume 被拒绝时不会到这里）
+            if (resuming) {
+                com.example.ragdemo.agent.runtime.AgentRunTrace.event("run_resumed", run.getRunId(),
+                        java.util.Map.of("resumed", true,
+                                "remainingMs", guard.remainingMillis()));
+            }
             try {
-                Optional<RagAgentState> invoked = resuming
-                        // 真实 Resume：从该 thread 的最后 checkpoint 边界继续
-                        ? graph.invoke(GraphInput.resume(), config)
-                        : graph.invoke(buildInitialState(run, trimmed, kbId), config);
+                AgentLifecycleException pre = currentLifecycleException(run);
+                if (pre != null) {
+                    throw pre;
+                }
+                Optional<RagAgentState> invoked;
+                try (var runScope = com.example.ragdemo.common.RequestContext.openScope(
+                        com.example.ragdemo.common.RequestContext.RUN_ID, run.getRunId())) {
+                    // P1-Final-F2：把本次 lease 的 fencing token 写入状态（随 Checkpoint 持久化，
+                    // 触发器据此做代际校验；不依赖线程/连接池上下文，异步写入同样有效）。
+                    java.util.Map<String, Object> resumeInput = java.util.Map.<String, Object>of(
+                            RagAgentState.AGENT_FENCING_TOKEN, lease.fencingToken());
+                    java.util.Map<String, Object> initialWithToken = resuming ? java.util.Map.of()
+                            : withFencingToken(buildInitialState(run, trimmed, kbId), lease.fencingToken());
+                    invoked = resuming
+                            // 真实 Resume：从该 thread 的最后 checkpoint 边界继续
+                            ? graph.invoke(GraphInput.resume(resumeInput), config)
+                            : graph.invoke(initialWithToken, config);
+                }
                 finalState = invoked.orElseThrow(() -> new IllegalStateException("图未返回终态状态"));
+            } catch (AgentLifecycleException e) {
+                // P1-C：取消/超时 ⇒ 用 owner+token 收敛终态，且不提交 Chat/Memory
+                return handleLifecycleTermination(run, lease, e, started);
             } catch (RuntimeException e) {
+                // LangGraph4j 会把节点异常包装成 GraphRunnerException/CompletionException ⇒ 需解包
+                AgentLifecycleException lifecycle = findLifecycle(e);
+                if (lifecycle != null) {
+                    return handleLifecycleTermination(run, lease, lifecycle, started);
+                }
                 // 失败/中断：owner+token 保护的写入 ⇒ 过期/失权执行者无法提交中断状态
                 registry.markStatus(lease, "INTERRUPTED", "GRAPH_FAILED");
+                if (metrics != null) {
+                    metrics.agent("failure", System.currentTimeMillis() - started);
+                }
                 log.error("[agent-durable] 图执行失败: runId={}, path={}, type={}", run.getRunId(), path,
                         e.getClass().getSimpleName());
                 throw e;
@@ -175,11 +229,34 @@ public class AgentDurableRunService {
                         "执行权已易主，本次执行不再提交结果（请用可信身份重新发起恢复）");
             }
 
+            // P1-C：外部调用返回后再次检查生命周期 —— 超时/取消的迟到结果不得提交
+            AgentLifecycleException post = currentLifecycleException(run);
+            if (post != null) {
+                String status = post.kind() == AgentLifecycleException.Kind.TIMED_OUT ? "TIMED_OUT" : "CANCELLED";
+                String code = post.kind() == AgentLifecycleException.Kind.TIMED_OUT ? "AGENT_TIMEOUT"
+                        : "AGENT_CANCELLED";
+                registry.markStatus(lease, status, code);
+                if (metrics != null) {
+                    metrics.agent(post.kind() == AgentLifecycleException.Kind.TIMED_OUT ? "timeout" : "cancelled",
+                            System.currentTimeMillis() - started);
+                }
+                log.warn("[agent-durable] 图返回后检测到生命周期终止，放弃提交: runId={}, kind={}", run.getRunId(),
+                        post.kind());
+                return terminalOutcome(registry.reload(run.getRunId()), status,
+                        post.kind() == AgentLifecycleException.Kind.TIMED_OUT ? "Run 已超时终止（AGENT_TIMEOUT）"
+                                : "Run 已取消（AGENT_CANCELLED）",
+                        System.currentTimeMillis() - started);
+            }
+
             // ⑥ 终态对账（补交记忆 / 只补终态 / 未完成不写可信记忆）—— 写入受当前租约保护
             reconciliation = reconciler.reconcile(registry.reload(run.getRunId()), finalState, lease);
 
             // L2 维护（降级：失败不影响已提交的回答）
             maintainL2(run, trimmed, finalState.finalAnswer());
+        }
+        if (metrics != null) {
+            metrics.agent(AgentFinishReason.ANSWERED.name().equals(finalState.finishReason()) ? "success" : "failure",
+                    System.currentTimeMillis() - started);
         }
         log.info("[agent-durable] run 完成: runId={}, path={}, action={}, finishReason={}, toolCalls={}",
                 run.getRunId(), path, reconciliation.action(), finalState.finishReason(),
@@ -353,6 +430,118 @@ public class AgentDurableRunService {
      * 由终态状态重建结果（与 {@code RagAgentService} 同一策略：非 ANSWERED 加【未完成】前缀 +
      * INCOMPLETE_RUN 警告，ok=false）。此处为小范围重复实现；后续可抽取共享映射（见报告 H）。
      */
+    /** 在异常链中查找生命周期异常（LangGraph4j 会包裹节点异常）。 */
+    private static AgentLifecycleException findLifecycle(Throwable throwable) {
+        Throwable current = throwable;
+        int depth = 0;
+        while (current != null && depth++ < 8) {
+            if (current instanceof AgentLifecycleException lifecycle) {
+                return lifecycle;
+            }
+            current = current.getCause();
+        }
+        return null;
+    }
+
+    /** 用 owner+token 收敛取消/超时终态；不提交 Chat/Memory。 */
+    private DurableRunOutcome handleLifecycleTermination(AgentRun run, AgentRunRegistry.Lease lease,
+            AgentLifecycleException e, long started) {
+        boolean timedOut = e.kind() == AgentLifecycleException.Kind.TIMED_OUT;
+        String status = timedOut ? "TIMED_OUT" : "CANCELLED";
+        String code = timedOut ? "AGENT_TIMEOUT" : "AGENT_CANCELLED";
+        boolean written = registry.markStatus(lease, status, code);
+        if (metrics != null) {
+            metrics.agent(timedOut ? "timeout" : "cancelled", System.currentTimeMillis() - started);
+        }
+        log.warn("[agent-durable] 生命周期终止: runId={}, kind={}, terminalWritten={}", run.getRunId(), e.kind(),
+                written);
+        return terminalOutcome(registry.reload(run.getRunId()), status,
+                timedOut ? "Run 已超时终止（AGENT_TIMEOUT）" : "Run 已取消（AGENT_CANCELLED）",
+                System.currentTimeMillis() - started);
+    }
+
+    /** 把 Fencing Token 合并进初始状态（Checkpoint 触发器读取该字段）。 */
+    private static java.util.Map<String, Object> withFencingToken(java.util.Map<String, Object> initialState,
+            long fencingToken) {
+        java.util.Map<String, Object> copy = new java.util.LinkedHashMap<>(initialState);
+        copy.put(RagAgentState.AGENT_FENCING_TOKEN, fencingToken);
+        return copy;
+    }
+
+    // ==================== P1-C：生命周期收敛 ====================
+
+    /**
+     * 在获取执行权之前处理终态 / 取消请求 / Deadline：
+     * 已终态直接返回；无人执行的取消/超时在此收敛；有活动执行者则报告"收敛中"（不重复执行）。
+     */
+    private DurableRunOutcome settleTerminalOrLifecycleBeforeExecution(AgentRun run, long started) {
+        AgentRun fresh = registry.reload(run.getRunId());
+        if (fresh == null) {
+            return null;
+        }
+        // COMPLETED/FAILED 仍走原有"终态重入"路径（返回已提交结果 + 幂等对账）；
+        // 只有生命周期终态（TIMED_OUT/CANCELLED）在此提前收敛，禁止再执行/补记忆。
+        if ("TIMED_OUT".equals(fresh.getStatus()) || "CANCELLED".equals(fresh.getStatus())) {
+            return terminalOutcome(fresh, fresh.getStatus(), terminalMessage(fresh.getStatus()),
+                    System.currentTimeMillis() - started);
+        }
+        AgentRunRegistry.Lifecycle lifecycle = registry.lifecycle(run.getRunId());
+        if (lifecycle == AgentRunRegistry.Lifecycle.CANCELLED) {
+            if (registry.settleCancelIfUnattended(run.getRunId())) {
+                AgentRun after = registry.reload(run.getRunId());
+                if (metrics != null) {
+                    metrics.agent("cancelled", System.currentTimeMillis() - started);
+                }
+                return terminalOutcome(after, "CANCELLED", "Run 已取消（AGENT_CANCELLED）",
+                        System.currentTimeMillis() - started);
+            }
+            throw new AgentRequestException(409, "AGENT_CANCELLING", "Run 正在取消，等待当前执行者收敛终态");
+        }
+        if (lifecycle == AgentRunRegistry.Lifecycle.TIMED_OUT) {
+            if (registry.settleTimeoutIfUnattended(run.getRunId())) {
+                AgentRun after = registry.reload(run.getRunId());
+                if (metrics != null) {
+                    metrics.agent("timeout", System.currentTimeMillis() - started);
+                }
+                return terminalOutcome(after, "TIMED_OUT", "Run 已超时终止（AGENT_TIMEOUT）",
+                        System.currentTimeMillis() - started);
+            }
+            throw new AgentRequestException(409, "AGENT_RUN_TIMED_OUT", "Run 已超时，等待当前执行者收敛终态");
+        }
+        return null;
+    }
+
+    /** 当前执行者在本进程内的协作式检查：取消 / Deadline（时间以数据库时钟为准）。 */
+    private AgentLifecycleException currentLifecycleException(AgentRun run) {
+        AgentRunRegistry.Lifecycle lifecycle = registry.lifecycle(run.getRunId());
+        if (lifecycle == AgentRunRegistry.Lifecycle.CANCELLED) {
+            return new AgentLifecycleException(AgentLifecycleException.Kind.CANCELLED, "AGENT_CANCELLED");
+        }
+        if (lifecycle == AgentRunRegistry.Lifecycle.TIMED_OUT) {
+            return new AgentLifecycleException(AgentLifecycleException.Kind.TIMED_OUT, "AGENT_TIMEOUT");
+        }
+        return null;
+    }
+
+    private static String terminalMessage(String status) {
+        if ("TIMED_OUT".equals(status)) {
+            return "Run 已超时终止（AGENT_TIMEOUT）";
+        }
+        if ("CANCELLED".equals(status)) {
+            return "Run 已取消（AGENT_CANCELLED）";
+        }
+        return "Run 已结束（" + status + "）";
+    }
+
+    private DurableRunOutcome terminalOutcome(AgentRun run, String finishReason, String message, long elapsedMs) {
+        long kbId = run.getKnowledgeBaseId() == null ? 0L : run.getKnowledgeBaseId();
+        AgentRunResult result = new AgentRunResult(run.getRunId(), run.getConversationId(), kbId, false, message,
+                List.of(), List.of(), finishReason, List.of(), List.of(), List.of(), List.of(), 0, 0, elapsedMs);
+        String status = registry.reload(run.getRunId()).getStatus();
+        return new DurableRunOutcome(run.getRunId(), run.getThreadId(), "LIFECYCLE_TERMINAL", status, finishReason,
+                result);
+    }
+
     private AgentRunResult toResult(AgentRun run, RagAgentState state,
             AgentReconciler.Reconciliation reconciliation) {
         String finishReason = state.finishReason().isBlank()

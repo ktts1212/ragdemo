@@ -28,7 +28,8 @@ public class GetOriginalPdfTool extends AbstractPaperTool {
     @Tool("获取原始 PDF 的授权句柄（不含链接；后续用 ReadPdfPages 按页读取）。仅 PDF 文档可用。")
     public ToolResult<PdfHandleService.IssuedHandle> getOriginalPdf(@P("文档 ID（documents.id）") Long documentId) {
         return guarded(TOOL_NAME, () -> {
-            PdfHandleService.IssuedHandle issued = pdfHandleService.issuePdfHandle(context(), documentId);
+            requireScopeDocument(documentId);
+        PdfHandleService.IssuedHandle issued = pdfHandleService.issuePdfHandle(context(), documentId);
             return ToolResult.ok(issued, List.of(
                     "OPAQUE_HANDLE: 句柄为服务端短期凭证，不含可访问 URL/MinIO 路径，请勿跨知识库使用",
                     "HANDLE_TTL: 有效约 " + limits().handleTtlSeconds() + " 秒；重启服务后全部失效"));

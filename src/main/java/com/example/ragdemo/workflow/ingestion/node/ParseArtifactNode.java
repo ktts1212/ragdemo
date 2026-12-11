@@ -64,7 +64,8 @@ public class ParseArtifactNode {
         }
 
         byte[] pdfBytes = download(state.sourceKey(), dbDocumentId);
-        statusUpdater.updateDocumentStatus(dbDocumentId, "parsing", 30, null);
+        statusUpdater.updateDocumentStatusForLease(state.taskId(), dbDocumentId, state.workerId(),
+                state.fencingToken(), "parsing", 30, null);
 
         PipelineResult result = pipeline.process(state.checksum(), pdfBytes, state.fileName());
         if (!result.valid()) {

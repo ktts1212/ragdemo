@@ -44,6 +44,10 @@ public class DocumentServiceImpl implements DocumentService {
     private final MinioService minioService;
     private final KafkaProducerService kafkaProducerService;
     private final ParseModeResolver parseModeResolver;
+
+    /** P1-D：上传短事务边界（MinIO 上传必须在事务外）。字段注入保持既有构造器签名。 */
+    @org.springframework.beans.factory.annotation.Autowired
+    private DocumentUploadTxService uploadTxService;
     private final ArtifactKeyBuilder artifactKeyBuilder;
 
     public DocumentServiceImpl(DocumentsMapper documentsMapper,
@@ -68,7 +72,6 @@ public class DocumentServiceImpl implements DocumentService {
     }
 
     @Override
-    @Transactional
     public KnowledgeDocumentDto upload(MultipartFile file, Long knowledgeBaseId, ParseMode requestedMode) {
         validateFile(file);
         checkKnowledgeBaseExists(knowledgeBaseId);
@@ -99,27 +102,40 @@ public class DocumentServiceImpl implements DocumentService {
         document.setChunkCount(0);
         document.setCreatedAt(LocalDateTime.now());
         document.setUpdatedAt(LocalDateTime.now());
-        documentsMapper.insert(document);
+        // P1-D：短事务 1 —— 只做 INSERT（不包含任何网络 I/O）
+        uploadTxService.createPending(document);
 
-        // ② 计算 artifact key 并上传（ACADEMIC 走版本化层级；GENERIC 保持既有路径，零回归）
+        // ② 计算 artifact key 并在**事务外**上传（ACADEMIC 版本化；GENERIC 保持既有路径）
         String storagePath = parseMode == ParseMode.ACADEMIC
                 ? artifactKeyBuilder.sourceKey(document.getId(), document.getVersion(), ext)
                 : legacyStoragePath(knowledgeBaseId, storedFileName);
-        minioService.upload(file, storagePath);
-        documentsMapper.updateStoragePath(document.getId(), storagePath);
+        try {
+            minioService.upload(file, storagePath);
+        } catch (RuntimeException e) {
+            // MinIO 失败：文档置 failed（无任务），避免"上传未完成却被后续流程使用"
+            uploadTxService.markUploadFailed(document.getId(), "UPLOAD_STORAGE_FAILED: " + brief(e));
+            throw e;
+        }
 
-        // ③ 创建入库任务并投递 Kafka
-        IngestionTask task = new IngestionTask();
-        task.setDocumentId(document.getId());
-        task.setKnowledgeBaseId(knowledgeBaseId);
-        task.setStatus("pending");
-        task.setProgress(0);
-        task.setCreatedAt(LocalDateTime.now());
-        task.setUpdatedAt(LocalDateTime.now());
-        ingestionTaskMapper.insert(task);
+        // ③ 短事务 2 —— 回填 storage_path + 创建 ingestion_task(pending)
+        IngestionTask task;
+        try {
+            task = uploadTxService.confirmUploaded(document.getId(), storagePath, knowledgeBaseId);
+        } catch (RuntimeException e) {
+            // 对象已写入但确认失败：标记 failed；对象可能成为孤儿（残余风险，不做无保护删除）
+            uploadTxService.markUploadFailed(document.getId(), "UPLOAD_CONFIRM_FAILED: " + brief(e));
+            throw e;
+        }
+        document.setStoragePath(storagePath);
 
-        kafkaProducerService.sendDocumentIngestionTask(new DocumentIngestionMessage(
-                document.getId(), knowledgeBaseId, task.getId()));
+        // ④ Kafka 通知（事务外、非事务消息）；失败不丢任务：pending 任务由恢复调度器接管
+        try {
+            kafkaProducerService.sendDocumentIngestionTask(new DocumentIngestionMessage(
+                    document.getId(), knowledgeBaseId, task.getId()));
+        } catch (RuntimeException e) {
+            log.warn("Kafka 通知失败（任务已持久化，将由恢复调度器接管）: taskId={}, documentId={}, err={}",
+                    task.getId(), document.getId(), brief(e));
+        }
 
         log.info("上传完成: documentId={}, parseMode={}, version={}, storagePath={}",
                 document.getId(), parseMode, document.getVersion(), storagePath);
@@ -127,6 +143,12 @@ public class DocumentServiceImpl implements DocumentService {
     }
 
     /** 通用链路沿用既有命名（knowledge-base/{kbId}/{yyyyMMdd}/{uuid}{ext}）。 */
+    /** 仅取异常简要信息（不写入详细堆栈/连接串到状态字段）。 */
+    private static String brief(Throwable e) {
+        String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+        return m.length() > 300 ? m.substring(0, 300) : m;
+    }
+
     private String legacyStoragePath(Long knowledgeBaseId, String storedFileName) {
         String dateStr = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"));
         return String.format("knowledge-base/%d/%s/%s", knowledgeBaseId, dateStr, storedFileName);

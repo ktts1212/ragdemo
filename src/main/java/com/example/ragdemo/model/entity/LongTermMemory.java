@@ -29,4 +29,5 @@ public class LongTermMemory {
     private Long supersededBy;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
+    private LocalDateTime deletedAt;
 }

@@ -38,6 +38,8 @@ public final class AgentLeaseGuard implements AutoCloseable {
     private final AgentRunRegistry.Lease lease;
     private final long ttlSeconds;
     private final long heartbeatIntervalSeconds;
+    /** P2-C3 F1：权威 Run Deadline（epoch millis）；0=未知（Non-Durable/测试）。 */
+    private long deadlineEpochMillis;
 
     private final AtomicBoolean lost = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -75,6 +77,16 @@ public final class AgentLeaseGuard implements AutoCloseable {
             log.warn("[agent-lease] 心跳间隔过大，已收敛为 TTL/4: runId={}, interval={}s", lease.runId(), interval);
         }
         AgentLeaseGuard guard = new AgentLeaseGuard(registry, lease, ttlSeconds, interval);
+        // P2-C3 F1：从数据库权威 Run 记录读取 Deadline（Resume 也读同一条，不会延长）
+        try {
+            var run = registry.reload(lease.runId());
+            if (run != null && run.getDeadlineAt() != null) {
+                guard.deadlineEpochMillis = run.getDeadlineAt()
+                        .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+            }
+        } catch (RuntimeException ignored) {
+            // Deadline 不可读：保持未知，退回工具自身超时
+        }
         guard.startHeartbeat();
         return guard;
     }
@@ -159,8 +171,32 @@ public final class AgentLeaseGuard implements AutoCloseable {
      * 该方法<b>必须</b>在任何"会启动新工作"的代码之前调用，并且不得被 ToolError 之类的
      * {@code RuntimeException} 捕获块吞掉。
      */
-    public void assertHeld(String where) {
-        if (lost.get()) {
+    /**
+     * P1-C：取消 / Deadline 检查（数据库时钟）。失败抛 {@link AgentLifecycleException}，
+     * 由上层用 owner+token 收敛终态并跳过 Chat/Memory 提交。
+     */
+    /** 剩余 Run 时间（毫秒）；-1 表示未知（Non-Durable/未配置），0 表示已到期。 */
+    public long remainingMillis() {
+        if (deadlineEpochMillis <= 0) {
+            return -1;
+        }
+        return Math.max(0, deadlineEpochMillis - System.currentTimeMillis());
+    }
+
+    public void assertRunnable(String where) {
+        if (closed.get()) {
+            return;
+        }
+        AgentRunRegistry.Lifecycle lifecycle = registry.lifecycle(lease.runId());
+        if (lifecycle == AgentRunRegistry.Lifecycle.CANCELLED) {
+            throw new AgentLifecycleException(AgentLifecycleException.Kind.CANCELLED, "AGENT_CANCELLED @ " + where);
+        }
+        if (lifecycle == AgentRunRegistry.Lifecycle.TIMED_OUT) {
+            throw new AgentLifecycleException(AgentLifecycleException.Kind.TIMED_OUT, "AGENT_TIMEOUT @ " + where);
+        }
+    }
+
+    public void assertHeld(String where) {        if (lost.get()) {
             throw leaseLost(where, "本地已判定失去执行权");
         }
         if (closed.get()) {

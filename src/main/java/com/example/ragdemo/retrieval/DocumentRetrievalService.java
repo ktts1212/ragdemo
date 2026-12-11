@@ -24,4 +24,22 @@ public interface DocumentRetrievalService {
      * @throws IllegalArgumentException 参数非法（request/query 为空、缺 knowledgeBaseId、topK ≤ 0）
      */
     List<RetrievedChunk> retrieve(RetrievalRequest request);
+
+    /**
+     * P0-B：限定单篇文档的检索（严格过滤，不回退全 KB）。
+     *
+     * <p>实现说明：当前 SQL 未暴露 documentId 下推，因此先放大候选召回（topK×20，上限 500）
+     * 再按 documentId 过滤，避免"跨文档 TopK 占满导致目标文献 Chunk 被饿死"。
+     * 当知识库文档数明显增大时，应改为 mapper SQL 下推（`AND d.id = #{documentId}`）。
+     */
+    default List<RetrievedChunk> retrieveInDocument(RetrievalRequest request, long documentId) {
+        int want = request.topK() == null ? 5 : request.topK();
+        int expanded = Math.min(500, Math.max(100, want * 20));
+        RetrievalRequest wider = new RetrievalRequest(request.query(), request.knowledgeBaseId(), expanded,
+                request.minScore());
+        return retrieve(wider).stream()
+                .filter(c -> c.documentId() != null && c.documentId() == documentId)
+                .limit(want)
+                .toList();
+    }
 }

@@ -44,6 +44,7 @@ public class ToolExecutorNode {
     private final AgentLimits limits;
     private final ObjectMapper objectMapper;
     private final com.example.ragdemo.agent.runtime.AgentLeaseGuard guard;
+    private final com.example.ragdemo.metrics.RagMetrics metrics;
 
     /** 可恢复的工具错误码（Step 4E-5F）：仅此码允许一次有界恢复机会。 */
     private static final String RECOVERABLE_CODE = "HANDLE_INVALID";
@@ -57,10 +58,18 @@ public class ToolExecutorNode {
     /** Step 4E-4：注入执行权守卫（{@code null} = 无守卫，内存态/非 Durable 路径）。 */
     public ToolExecutorNode(ToolRegistry registry, AgentLimits limits, ObjectMapper objectMapper,
             com.example.ragdemo.agent.runtime.AgentLeaseGuard guard) {
+        this(registry, limits, objectMapper, guard, null);
+    }
+
+    /** P1-B：额外注入指标门面（{@code null} = 不记录指标，测试/无 Spring 场景）。 */
+    public ToolExecutorNode(ToolRegistry registry, AgentLimits limits, ObjectMapper objectMapper,
+            com.example.ragdemo.agent.runtime.AgentLeaseGuard guard,
+            com.example.ragdemo.metrics.RagMetrics metrics) {
         this.registry = registry;
         this.limits = limits;
         this.objectMapper = objectMapper;
         this.guard = guard;
+        this.metrics = metrics;
     }
 
     /**
@@ -76,6 +85,9 @@ public class ToolExecutorNode {
     public Map<String, Object> apply(RagAgentState state) {
         // 旧执行者（已被接管/失权）不得启动任何工具调用
         assertHeld("tools:entry");
+        if (guard != null) {
+            guard.assertRunnable("tools:entry");
+        }
         Map<String, Object> delta = new LinkedHashMap<>();
         List<AgentToolCall> pending = state.pendingToolCalls();
         if (pending.isEmpty()) {
@@ -103,7 +115,10 @@ public class ToolExecutorNode {
             // Step 4E-4B：**每个 Tool Call 之前**都校验执行权 ——
             // 旧 Worker 在 Tool A 执行后失权，则 B/C 连"开始"都不允许（抛 409，不伪造 Tool Result）。
             // 此处刻意不在任何 catch 内：AGENT_LEASE_LOST 必须向上传播，不得被 ToolError 吞掉。
-            assertHeld("tools:before-call[" + index + "]:" + call.name());
+                assertHeld("tools:before-call[" + index + "]:" + call.name());
+                if (guard != null) {
+                    guard.assertRunnable("tools:before-call");
+                }
             if (used >= limits.maxToolCalls()) {
                 finishReason = AgentFinishReason.BUDGET_EXHAUSTED.name();
                 errors.add("BUDGET_EXHAUSTED: 工具调用总额度 " + limits.maxToolCalls() + " 已用尽");
@@ -116,6 +131,7 @@ public class ToolExecutorNode {
             step++;
             long started = System.currentTimeMillis();
             String outcome;
+            String failureReason = null;
             String resultJson;
             boolean truncated = false;
             int evidenceCount = 0;
@@ -132,10 +148,45 @@ public class ToolExecutorNode {
                 }
             } else {
                 fingerprints.add(call.fingerprint());
-                ToolResult<?> result = registry.invoke(call.name(), call.arguments());
+                // P2-B H3-B：执行前按当前曝光策略复核；未暴露/未加载的工具不得通过伪造 ToolCall 执行
+                var exposedNowSpecs = registry.specificationsFor(state.messages(), state.toolsLoaded());
+                boolean exposedNow = !registry.hasExposure() || exposedNowSpecs == null
+                        || exposedNowSpecs.stream().anyMatch(s -> s.name().equals(call.name()));
+                ToolResult<?> result;
+                if (!exposedNow) {
+                    result = ToolResult.fail(ToolErrorCode.INVALID_ARGUMENT,
+                            "TOOL_NOT_EXPOSED: " + call.name());
+                    failureReason = "TOOL_NOT_EXPOSED";
+                } else {
+                    int streak = com.example.ragdemo.agent.runtime.AgentToolRuntimePolicy
+                            .distinctConsecutiveFailureKinds(state.trace(), call.name());
+                    if (streak >= com.example.ragdemo.agent.runtime.AgentToolRuntimePolicy.MAX_CONSECUTIVE_FAILURES) {
+                        result = ToolResult.fail(ToolErrorCode.LIMIT_EXCEEDED,
+                                "REPEATED_TOOL_FAILURE: " + call.name() + " failed " + streak
+                                        + " consecutive times; use another tool or finalize");
+                        failureReason = "REPEATED_TOOL_FAILURE";
+                    } else {
+                        // P2-C3 F1：有效等待 = min(配置的工具超时, 当前 Run 剩余 Deadline)
+                        long effective = com.example.ragdemo.agent.runtime.AgentToolRuntimePolicy.TOOL_TIMEOUT_MS;
+                        long remaining = guard == null ? -1 : guard.remainingMillis();
+                        if (remaining >= 0) {
+                            effective = Math.min(effective, remaining);
+                        }
+                        if (remaining == 0) {
+                            result = ToolResult.fail(ToolErrorCode.TIMEOUT,
+                                    "TOOL_DEADLINE_EXHAUSTED: remaining=0ms; tool not started");
+                        } else {
+                            result = com.example.ragdemo.agent.runtime.AgentToolRuntimePolicy.invokeWithTimeout(
+                                    registry, call.name(), call.arguments(), effective);
+                        }
+                    }
+                }
                 // Step 4E-4B：长耗时 Tool 返回后、**在处理结果之前**再校验一次执行权；
                 // 失权即抛（早于 tool 消息/来源/trace 写入 ⇒ 不会产生伪造 Tool Result）。
                 assertHeld("tools:after-call[" + index + "]:" + call.name());
+                if (guard != null) {
+                    guard.assertRunnable("tools:after-call");
+                }
                 if (!result.ok()) {
                     failures++;
                     String code = result.error() == null ? "UNKNOWN" : result.error().code().name();
@@ -149,7 +200,8 @@ public class ToolExecutorNode {
                 sources.addAll(extraction.sources());
                 handles.addAll(extraction.handles());
                 evidenceCount = extraction.sources().size();
-                Capped capped = capJson(toJson(result), limits.maxToolResultChars());
+                Capped capped = capJson(toJson(com.example.ragdemo.agent.runtime.ToolResultCompactor.apply(
+                        call.name(), result)), limits.maxToolResultChars());
                 resultJson = capped.json();
                 truncated = capped.truncated();
                 if (truncated) {
@@ -163,6 +215,21 @@ public class ToolExecutorNode {
             contextChars += toolMessage.charCount();
             trace.add(new AgentTraceEntry(step, call.name(), call.id(), outcome,
                     System.currentTimeMillis() - started, evidenceCount, truncated));
+            // P2-C4 H4：低基数失败归因（不改 ToolErrorCode、不改给 LLM 的结果结构）
+            if (failureReason == null && outcome != null && outcome.startsWith("ERROR:")) {
+                failureReason = switch (outcome.substring("ERROR:".length())) {
+                    case "TIMEOUT" -> "TOOL_TIMEOUT";
+                    case "LIMIT_EXCEEDED" -> "TOOL_BUSY";
+                    default -> null;
+                };
+            }
+            if (metrics != null) {
+                metrics.tool(call.name(), "OK".equals(outcome), System.currentTimeMillis() - started);
+            }
+            // P2-A1：工具级审计（不含原始参数/结果正文；仅元数据与长度）
+            log.info("[tool-audit] runId={} toolId={} tool={} callId={} outcome={} failureReason={} durationMs={} truncated={} resultChars={}",
+                    state.runId(), registry.toolId(call.name()), call.name(), call.id(), outcome, failureReason,
+                    System.currentTimeMillis() - started, truncated, resultJson.length());
 
             if (AgentFinishReason.LOOP_DETECTED.name().equals(finishReason)) {
                 // 同上：剩余未执行的调用也必须补齐 tool 消息
@@ -199,7 +266,11 @@ public class ToolExecutorNode {
         delta.put(RagAgentState.TRACE, AgentStateCodec.encode(trace));
         delta.put(RagAgentState.ERRORS, AgentStateCodec.encode(errors));
         delta.put(RagAgentState.WARNINGS, AgentStateCodec.encode(warnings));
-        delta.put(RagAgentState.CALL_FINGERPRINTS, AgentStateCodec.encode(new ArrayList<>(fingerprints)));
+            delta.put(RagAgentState.CALL_FINGERPRINTS, AgentStateCodec.encode(new ArrayList<>(fingerprints)));
+            // P2-B H3：只由本节点（可信执行器）记录 search_tools 的成功发现结果，随 Checkpoint 持久化
+            java.util.LinkedHashSet<String> loadedTools = new java.util.LinkedHashSet<>(state.toolsLoaded());
+            loadedTools.addAll(com.example.ragdemo.agent.discovery.ToolExposure.discovered(messages));
+            delta.put(RagAgentState.TOOLS_LOADED, AgentStateCodec.encode(new ArrayList<>(loadedTools)));
         delta.put(RagAgentState.PENDING_TOOL_CALLS, AgentStateCodec.encode(List.of()));
         delta.put(RagAgentState.TOOL_CALLS_USED, used);
         delta.put(RagAgentState.DUPLICATE_CALLS, duplicates);

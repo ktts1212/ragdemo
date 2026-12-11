@@ -50,6 +50,8 @@ public class AgentProperties {
 
     /** Agent 使用的模型 key（缺省用 rag.default-model）。 */
     private String modelKey;
+    /** P2-B: ALL_ALLOWED (default) | ON_DEMAND. */
+    private String toolExposure = "ALL_ALLOWED";
 
     /** Day 2 Step 4：记忆 / Checkpoint / 恢复 相关配置（默认全部关闭 ⇒ 退回 Step 3 内存态）。 */
     private Durable durable = new Durable();

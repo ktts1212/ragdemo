@@ -103,7 +103,8 @@ public class EmbedBatchNode {
         int next = index + 1;
         int total = Math.max(1, state.totalBatches());
         int progress = Math.min(90, 70 + (int) Math.round(next * 20.0 / total));
-        statusUpdater.updateDocumentStatus(dbDocumentId, "embedding", progress, null);
+        statusUpdater.updateDocumentStatusForLease(state.taskId(), dbDocumentId, state.workerId(),
+                state.fencingToken(), "embedding", progress, null);
 
         Map<String, Object> delta = new LinkedHashMap<>();
         delta.put(IngestionState.NEXT_BATCH_INDEX, next);   // base ⇒ 绝对值

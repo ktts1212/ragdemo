@@ -29,6 +29,12 @@ public class KafkaConsumerService {
             groupId = "${rag.kafka.consumer-group-id:rag-ingestion-group}")
     public void consume(DocumentIngestionMessage message) {
         log.info("收到入库消息: documentId={}, taskId={}", message.documentId(), message.taskId());
-        ingestionService.ingest(message.documentId(), message.taskId());
+        try (var taskScope = com.example.ragdemo.common.RequestContext.openScope(
+                com.example.ragdemo.common.RequestContext.TASK_ID, message.taskId())) {
+            ingestionService.ingest(message.documentId(), message.taskId());
+        } finally {
+            // 消费线程复用：确保本条消息的 taskId 不泄漏到下一条
+            org.slf4j.MDC.remove(com.example.ragdemo.common.RequestContext.TASK_ID);
+        }
     }
 }

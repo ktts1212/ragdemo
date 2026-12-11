@@ -48,4 +48,31 @@ public interface DocumentsMapper extends BaseMapper<KnowledgeDocument> {
      */
     @Update("UPDATE documents SET storage_path = #{storagePath}, updated_at = NOW() WHERE id = #{id}")
     int updateStoragePath(@Param("id") Long id, @Param("storagePath") String storagePath);
+
+    /**
+     * P1-Final-E：确认上传时的 CAS 写入。
+     * <p>仅当文档仍处于 uploaded 且 storage_path 为空时成功；若已被悬挂扫描判定为 failed，
+     * 返回 0，调用方必须回滚（不得把迟到的确认写成成功）。
+     */
+    @Update("UPDATE documents SET storage_path = #{storagePath}, updated_at = NOW() "
+            + "WHERE id = #{id} AND status = 'uploaded' AND (storage_path IS NULL OR storage_path = '')")
+    int confirmStoragePath(@Param("id") Long id, @Param("storagePath") String storagePath);
+
+    /**
+     * P1-Final-E：候选悬挂上传（uploaded + storage_path 为空 + 无 task + 超过安全时限）。
+     */
+    @Select("SELECT d.id FROM documents d WHERE d.status = 'uploaded' AND (d.storage_path IS NULL OR d.storage_path = '') "
+            + "AND d.created_at < #{cutoff} AND NOT EXISTS "
+            + "(SELECT 1 FROM ingestion_tasks t WHERE t.document_id = d.id) "
+            + "ORDER BY d.id LIMIT #{limit}")
+    List<Long> findStaleUploads(@Param("cutoff") java.time.LocalDateTime cutoff, @Param("limit") int limit);
+
+    /**
+     * P1-Final-E：原子收敛悬挂上传（条件更新；并发 confirm 先提交则本语句不命中）。
+     */
+    @Update("UPDATE documents SET status = 'failed', progress = 100, "
+            + "error_message = 'UPLOAD_INTERRUPTED: upload confirmation never committed', updated_at = NOW() "
+            + "WHERE id = #{id} AND status = 'uploaded' AND (storage_path IS NULL OR storage_path = '') "
+            + "AND NOT EXISTS (SELECT 1 FROM ingestion_tasks t WHERE t.document_id = documents.id)")
+    int markUploadInterrupted(@Param("id") Long id);
 }

@@ -76,7 +76,12 @@ public class WorkflowReconciliationService {
         Result result = reconcile(document, taskId);
         switch (result.outcome()) {
             case NO_CHECKPOINT -> {
-                coordinator.execute(document, taskId);
+                Optional<IngestionState> executed = coordinator.execute(document, taskId);
+                if (executed.isEmpty()) {
+                    // 未取得执行权（他人持有 / 退避未到期）⇒ 不得报告 EXECUTED
+                    return new Result(Outcome.LEASE_HELD_BY_OTHER,
+                            "no lease acquired (held by other or retry not due)");
+                }
                 return new Result(Outcome.EXECUTED, "first run via coordinator");
             }
             case GRAPH_ALREADY_ENDED -> {

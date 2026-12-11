@@ -48,7 +48,8 @@ public class ChunkNode {
     public Map<String, Object> apply(IngestionState state) {
         long dbDocumentId = state.dbDocumentId();
         int version = state.documentVersion();
-        statusUpdater.updateDocumentStatus(dbDocumentId, "chunking", 45, null);
+        statusUpdater.updateDocumentStatusForLease(state.taskId(), dbDocumentId, state.workerId(),
+                state.fencingToken(), "chunking", 45, null);
 
         AcademicDocument canonical = artifacts.readCanonical(state.canonicalKey());
         ChunkingResult chunking = chunker.chunk(canonical);

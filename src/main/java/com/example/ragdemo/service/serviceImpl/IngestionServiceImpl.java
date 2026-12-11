@@ -105,10 +105,19 @@ public class IngestionServiceImpl implements IngestionService {
                         reconciliation.recoverOrExecute(knowledgeDocument, taskId);
                 log.info("ACADEMIC 图对账/执行: taskId={}, outcome={}, detail={}",
                         taskId, result.outcome(), result.detail());
+            } catch (com.example.ragdemo.workflow.runtime.WorkflowHandledException e) {
+                // P1-A（R-B1）：协调层已完成状态转换（failed / retry_wait / 失权不写）。
+                // 外层**不得**再无条件覆盖，只记录可观测信息。
+                log.info("入库异常已由协调层处理，保持其状态: taskId={}, kind={}, code={}", taskId, e.kind(),
+                        e.code());
             } catch (Exception e) {
                 String message = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                statusUpdater.updateDocumentStatus(documentId, "failed", 100, message);
-                statusUpdater.markTaskFailed(taskId, message);
+                // P1-A（R-B2）：兜底只在"任务仍未被任何 Worker 持有"时生效，避免覆盖他人状态。
+                int updated = statusUpdater.failTaskIfUnclaimed(taskId, message);
+                if (updated == 1) {
+                    statusUpdater.updateDocumentStatus(documentId, "failed", 100, message);
+                }
+                log.error("图入库异常（协调层之前）: taskId={}, documentId={}", taskId, documentId, e);
             }
             return;
         }

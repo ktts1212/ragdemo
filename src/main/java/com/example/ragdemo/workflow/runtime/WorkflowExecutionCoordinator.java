@@ -41,8 +41,12 @@ public class WorkflowExecutionCoordinator {
     private final IngestionWorkflowRunner ingestionWorkflowRunner;
     private final DocumentsMapper documentsMapper;
     private final FailureClassifier failureClassifier;
+    private final com.example.ragdemo.rag.ingest.IngestionStatusUpdater statusUpdater;
+    private final com.example.ragdemo.metrics.RagMetrics metrics;
     private final long leaseTtlSeconds;
     private final long retryBackoffSeconds;
+    private final long retryBackoffMaxSeconds;
+    private final int maxAttempts;
 
     /** 本进程内所有执行共用的 Worker ID（同进程内可区分不同 Worker 进程）。 */
     private final String workerId = TaskLeaseService.newWorkerId("worker");
@@ -56,13 +60,18 @@ public class WorkflowExecutionCoordinator {
 
     public WorkflowExecutionCoordinator(TaskLeaseService leaseService,
             IngestionWorkflowRunner ingestionWorkflowRunner, DocumentsMapper documentsMapper,
-            FailureClassifier failureClassifier, RagProperties ragProperties) {
+            FailureClassifier failureClassifier, com.example.ragdemo.rag.ingest.IngestionStatusUpdater statusUpdater,
+            com.example.ragdemo.metrics.RagMetrics metrics, RagProperties ragProperties) {
         this.leaseService = leaseService;
         this.ingestionWorkflowRunner = ingestionWorkflowRunner;
         this.documentsMapper = documentsMapper;
         this.failureClassifier = failureClassifier;
+        this.statusUpdater = statusUpdater;
+        this.metrics = metrics;
         this.leaseTtlSeconds = ragProperties.getWorkflow().getIngestion().getLeaseTtlSeconds();
         this.retryBackoffSeconds = ragProperties.getWorkflow().getIngestion().getRetryBackoffSeconds();
+        this.retryBackoffMaxSeconds = ragProperties.getWorkflow().getIngestion().getRetryBackoffMaxSeconds();
+        this.maxAttempts = Math.max(1, ragProperties.getWorkflow().getIngestion().getMaxAttempts());
     }
 
     public String workerId() {
@@ -88,6 +97,14 @@ public class WorkflowExecutionCoordinator {
      * @return 未取得执行权时为空；否则返回图终态（异常会向上抛出，任务状态已按分类处理）
      */
     public Optional<IngestionState> execute(KnowledgeDocument document, long taskId) {
+        long started = System.currentTimeMillis();
+        try (var ignored = com.example.ragdemo.common.RequestContext.openScope(
+                com.example.ragdemo.common.RequestContext.TASK_ID, taskId)) {
+            return doExecute(document, taskId, started);
+        }
+    }
+
+    private Optional<IngestionState> doExecute(KnowledgeDocument document, long taskId, long started) {
         Optional<Lease> acquired = leaseService.tryAcquire(taskId, workerId, leaseTtlSeconds);
         if (acquired.isEmpty()) {
             log.info("未取得执行权，跳过本次执行: taskId={}, worker={}", taskId, workerId);
@@ -100,26 +117,58 @@ public class WorkflowExecutionCoordinator {
                 // finalize 节点已用 owner+token 标记成功；此处仅记录
                 log.info("入库图完成: taskId={}, owner={}, token={}", taskId, lease.owner(),
                         lease.fencingToken());
+                metrics.ingestion("success", System.currentTimeMillis() - started);
                 return Optional.of(state);
             }
             // 图未走到 END（例如被人工中断/状态未收敛）：不标成功，交给调度器继续
             log.warn("入库图未到达 END，转入待恢复: taskId={}, status={}", taskId, state.status());
             leaseService.markRetryWait(lease, "GRAPH_NOT_FINISHED", "status=" + state.status(),
                     retryBackoffSeconds);
+            metrics.ingestion("retry_wait", System.currentTimeMillis() - started);
             return Optional.of(state);
         } catch (RuntimeException e) {
             FailureClassifier.Result result = failureClassifier.classify(e);
             String message = brief(e);
             switch (result.kind()) {
-                case LEASE_LOST -> log.warn("执行权已易主，本 Worker 不写任务状态: taskId={}, owner={}",
+                case LEASE_LOST -> log.warn("执行权已易主，旧 Worker 不写任何状态: taskId={}, owner={}",
                         taskId, lease.owner());
-                case PERMANENT -> leaseService.markFailed(lease, result.code(), message);
-                case TRANSIENT -> leaseService.markRetryWait(lease, result.code(), message,
-                        retryBackoffSeconds);
+                case PERMANENT -> {
+                    statusUpdater.markFailedGuarded(taskId, document.getId(), lease.owner(), lease.fencingToken(),
+                            result.code(), message);
+                }
+                case TRANSIENT -> {
+                    int attempts = leaseService.attempts(taskId);
+                    if (attempts >= maxAttempts) {
+                        // P1-A（R-B4）：重试预算耗尽 ⇒ 明确终态，不再进入 retry_wait
+                        log.warn("重试预算耗尽: taskId={}, attempts={}, max={}", taskId, attempts, maxAttempts);
+                        statusUpdater.markFailedGuarded(taskId, document.getId(), lease.owner(),
+                                lease.fencingToken(), "MAX_ATTEMPTS_EXCEEDED", message);
+                    } else {
+                        long backoff = backoffSeconds(attempts);
+                        leaseService.markRetryWait(lease, result.code(), message, backoff);
+                        log.info("瞬态失败，进入重试等待: taskId={}, attempts={}, backoffSeconds={}", taskId, attempts,
+                                backoff);
+                    }
+                }
             }
-            throw e;
+            // 状态转换已由本协调层完成 ⇒ 用受检异常告知上层"不要再兜底写状态"
+            String outcome = switch (result.kind()) {
+                case LEASE_LOST -> "fencing_rejected";
+                case PERMANENT -> "failed";
+                case TRANSIENT -> leaseService.attempts(taskId) >= maxAttempts ? "failed" : "retry_wait";
+            };
+            metrics.ingestion(outcome, System.currentTimeMillis() - started);
+            throw new WorkflowHandledException(result.kind(), result.code(), message, e);
         }
     }
+
+    /** 指数退避：base * 2^(attempts-1)，上限 retryBackoffMaxSeconds（不阻塞线程）。 */
+    long backoffSeconds(int attempts) {
+        int exponent = Math.max(0, Math.min(attempts - 1, 10));
+        long value = retryBackoffSeconds * (1L << exponent);
+        return Math.max(retryBackoffSeconds, Math.min(value, retryBackoffMaxSeconds));
+    }
+
 
     private static String brief(Throwable e) {
         String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();

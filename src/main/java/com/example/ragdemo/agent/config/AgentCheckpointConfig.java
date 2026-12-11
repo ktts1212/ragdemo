@@ -44,4 +44,22 @@ public class AgentCheckpointConfig {
                 .stateSerializer(agentStateSerializer)
                 .build();
     }
+
+    /** P1-Final-F2：在 Saver 建表之后安装 Checkpoint 代际触发器（幂等；新库/旧库都适用）。 */
+    @Bean
+    public org.springframework.beans.factory.InitializingBean agentCheckpointFenceInstaller(
+            @org.springframework.beans.factory.annotation.Qualifier("agentPostgresSaver") PostgresSaverV2 saver,
+            DataSource dataSource) {
+        return () -> {
+            try (java.io.InputStream in = getClass().getResourceAsStream("/db/migration/V12__agent_checkpoint_generation.sql")) {
+                String sql = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                try (java.sql.Connection c = dataSource
+                        .getConnection(); java.sql.Statement st = c.createStatement()) {
+                    st.execute(sql);
+                }
+            } catch (Exception e) {
+                throw new IllegalStateException("AGENT_CHECKPOINT_FENCE_INSTALL_FAILED", e);
+            }
+        };
+    }
 }

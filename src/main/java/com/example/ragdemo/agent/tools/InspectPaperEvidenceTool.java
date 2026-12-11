@@ -30,7 +30,17 @@ public class InspectPaperEvidenceTool extends AbstractPaperTool {
             @P("目标类型 TABLE/FIGURE/EQUATION/PARAGRAPH/KEYWORD") String targetType,
             @P("标签或查询串，如 \"Table 2\" 或关键词") String target,
             @P("可选页码过滤，1-based") Integer pageNumber) {
-        return guarded(TOOL_NAME, () -> ToolResult.ok(evidenceService.inspect(context(), documentId, pdfHandle,
-                targetType, target, pageNumber)));
+        return guarded(TOOL_NAME, () -> {
+            if (context().restricted()) {
+                if (documentId == null) {
+                    throw PaperToolException.notFoundOrForbidden(
+                            "documentId is required under research scope; pdfHandle-only access is disabled");
+                }
+                requireScopeDocument(documentId);
+            }
+            String scopedHandle = context().restricted() ? null : pdfHandle;
+            return ToolResult.ok(evidenceService.inspect(context(), documentId, scopedHandle,
+                    targetType, target, pageNumber));
+        });
     }
 }

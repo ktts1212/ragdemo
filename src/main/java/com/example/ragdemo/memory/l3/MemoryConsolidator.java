@@ -39,6 +39,12 @@ public class MemoryConsolidator {
 
     private final LongTermMemoryMapper mapper;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private MemoryChangeService changeService;
+
+    @org.springframework.beans.factory.annotation.Value("${rag.memory.v2.write-enabled:false}")
+    private boolean v2WriteEnabled;
+
     public MemoryConsolidator(LongTermMemoryMapper mapper, MemoryProperties properties) {
         this.mapper = mapper;
         this.properties = properties;
@@ -54,6 +60,9 @@ public class MemoryConsolidator {
             String conversationId, String messageId, String runId) {
         if (embedding == null || embedding.length != 1024) {
             throw new IllegalArgumentException("embedding 必须是 1024 维（调用方需在事务外算好）");
+        }
+        if (v2WriteEnabled && changeService != null) {
+            return applyV2(principalId, scopeKey, candidate, embedding, conversationId, messageId, runId);
         }
         String slot = LongTermMemoryStore.canonicalKey(principalId, scopeKey, candidate);
         String hash = LongTermMemoryStore.contentHash(candidate.content());
@@ -112,6 +121,52 @@ public class MemoryConsolidator {
         log.info("[l3-consolidate] 冲突保留（不覆盖 ACTIVE）: slot={}, activeId={}", slot.substring(0, 12),
                 active.getMemoryId());
         return Outcome.CONFLICT;
+    }
+
+
+    /** Experimental opt-in path: all writes go through MemoryChangeService (same-slot semantics). */
+    private Outcome applyV2(String principalId, String scopeKey, MemoryCandidate candidate, float[] embedding,
+            String conversationId, String messageId, String runId) {
+        String slot = LongTermMemoryStore.canonicalKey(principalId, scopeKey, candidate);
+        String literal = LongTermMemoryStore.toVectorLiteral(embedding);
+        List<MemoryChangeService.EvidenceRef> evidence = (messageId == null || conversationId == null)
+                ? List.of() : List.of(new MemoryChangeService.EvidenceRef(conversationId, messageId, runId));
+        if (mapper.countRevoked(principalId, scopeKey, slot) > 0) {
+            return Outcome.REVOKED_SKIPPED;
+        }
+        LongTermMemory active = mapper.selectActiveForUpdate(principalId, scopeKey, slot);
+        String key = "v2:" + LongTermMemoryStore.contentHash((runId == null ? "na" : runId) + "|" + slot
+                + "|" + LongTermMemoryStore.contentHash(candidate.content()));
+        if (active == null) {
+            var r = changeService.apply(new MemoryChangeService.Request(MemoryChangeService.Op.CREATE,
+                    principalId, "EXTRACT", key + ":create", null, null, scopeKey, candidate.type(),
+                    candidate.subject(), candidate.predicate(), slot, candidate.content(), literal,
+                    (float) candidate.confidence(), evidence));
+            return switch (r.status()) {
+                case SUCCESS -> Outcome.INSERTED;
+                case NO_OP, DUPLICATE -> Outcome.NO_OP;
+                default -> Outcome.CONFLICT;
+            };
+        }
+        boolean sameContent = LongTermMemoryStore.contentHash(candidate.content()).equals(active.getContentHash());
+        boolean evidenceKnown = messageId == null
+                || changeService.evidenceLinked(active.getMemoryId(), principalId, messageId);
+        if (sameContent && evidenceKnown) {
+            return Outcome.NO_OP;
+        }
+        // Same content but NEW evidence must still produce a version (embedding reused by service).
+        boolean update = "UPDATE".equals(candidate.relation()) || (sameContent && !evidenceKnown);
+        var op = update ? MemoryChangeService.Op.UPDATE : MemoryChangeService.Op.CONFLICT;
+        var r = changeService.apply(new MemoryChangeService.Request(op, principalId, "EXTRACT",
+                key + ":" + op.name().toLowerCase(), active.getMemoryId(), active.getVersion(), scopeKey,
+                candidate.type(), candidate.subject(), candidate.predicate(), slot, candidate.content(),
+                literal, (float) candidate.confidence(), evidence));
+        return switch (r.status()) {
+            case SUCCESS -> update ? Outcome.SUPERSEDED : Outcome.CONFLICT;
+            case NO_OP -> Outcome.NO_OP;
+            case VERSION_CONFLICT -> Outcome.CONFLICT;
+            default -> Outcome.CONFLICT;
+        };
     }
 
     // ==================== Phase 4A：跨槽更新的"同槽校验" ====================

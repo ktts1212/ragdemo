@@ -51,6 +51,8 @@ public class MarkerHttpClient implements MarkerClient {
     private final MarkerProperties properties;
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.ragdemo.metrics.RagMetrics metrics;
 
     /**
      * 生产用构造器。
@@ -116,9 +118,16 @@ public class MarkerHttpClient implements MarkerClient {
                         return ResponseEntity.status(clientResponse.getStatusCode()).body(body);
                     });
         } catch (ResourceAccessException e) {
+            if (metrics != null) {
+                metrics.external("marker", "parse", false, System.currentTimeMillis() - start);
+            }
             throw mapTransportException(e);
         }
         long durationMs = System.currentTimeMillis() - start;
+        if (metrics != null) {
+            metrics.external("marker", "parse", System.currentTimeMillis() - start >= 0
+                    && response.getStatusCode().is2xxSuccessful(), durationMs);
+        }
 
         int httpStatus = response.getStatusCode().value();
         String body = response.getBody();

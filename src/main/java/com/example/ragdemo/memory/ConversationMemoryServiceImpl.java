@@ -5,6 +5,7 @@ import com.example.ragdemo.mapper.ChatConversationMapper;
 import com.example.ragdemo.mapper.ConversationMessageMapper;
 import com.example.ragdemo.model.entity.ChatConversation;
 import com.example.ragdemo.model.entity.ConversationMessage;
+import com.example.ragdemo.memory.l3.L3PrincipalResolver;
 
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.request.ChatRequest;
@@ -27,6 +28,9 @@ public class ConversationMemoryServiceImpl implements ConversationMemoryService 
     private final ChatConversationMapper conversationMapper;
     private final ConversationMessageMapper messageMapper;
     private final ChatModelFactory chatModelFactory;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private L3PrincipalResolver principalResolver;
 
     /** 滚动摘要提示词模板 */
     @Value("classpath:prompt/summary-prompt.txt")
@@ -76,6 +80,12 @@ public class ConversationMemoryServiceImpl implements ConversationMemoryService 
         conversation.setId(newId);
         conversation.setKnowledgeBaseId(knowledgeBaseId);
         conversation.setModelKey(modelKey);
+        if (principalResolver != null) {
+            String principal = principalResolver.principal();
+            if (principal != null && !principal.isBlank()) {
+                conversation.setPrincipalId(principal);
+            }
+        }
         conversationMapper.insert(conversation);
 
         log.info("新建会话: conversationId={}, kbId={}, model={}", newId, knowledgeBaseId, modelKey);

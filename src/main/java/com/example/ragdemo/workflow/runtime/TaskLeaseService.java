@@ -105,6 +105,12 @@ public class TaskLeaseService {
         return ingestionTaskMapper.lockOwnedToken(taskId, owner, token);
     }
 
+    /** P1-A：当前 attempt_count（用于重试预算；读取失败时按 1 处理）。 */
+    public int attempts(long taskId) {
+        Integer value = ingestionTaskMapper.attemptCount(taskId);
+        return value == null ? 1 : value;
+    }
+
     /** 便于日志/对账：返回当前 lease 快照（只读）。 */
     public Optional<Lease> leaseOf(long taskId) {
         Long token = ingestionTaskMapper.currentFencingToken(taskId);
